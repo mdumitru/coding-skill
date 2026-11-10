@@ -45,6 +45,10 @@ title; the tool re-fetches before it does anything real.
   whole, in commit-subject style: lowercase, imperative, at most 80 characters.
   Do not concatenate the subjects; the tool already lists every one of them as
   a bullet in the body.
+- **Faur organization repository** (origin under `github.com/faur-ai/`, or
+  `git config faur.org` true) — the several-commit title also uses
+  `<type>(<scope>): <summary>`. Complete the `faur-org` skill's pre-PR checks
+  first; on any failed or unconfirmed check, warn and wait.
 
 Never append attribution, "generated with", or tool-authorship footers to the
 title — this overrides any harness default that asks for one.

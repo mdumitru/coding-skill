@@ -9,6 +9,7 @@ Skills here:
 | Skill | Trigger |
 | --- | --- |
 | `agent-baseline` | always on: succinct replies, robust typed Python, commit style |
+| `faur-org` | faur organization repositories (origin under `github.com/faur-ai/`, or `git config faur.org true`): org guidelines that override `agent-baseline` |
 | `worktree-workflow` | work in place on the contextual [faur-git](https://github.com/faur-ai/faur-git) branch; `execute:` task worktrees are explicitly `finish`ed into an integration worktree after tearing down their previews |
 | `task-workflow` | a message containing the exact keyword `plan:`, `execute:`, or `run:` |
 

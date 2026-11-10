@@ -1,6 +1,6 @@
 ---
 name: agent-baseline
-description: Mandatory baseline conventions for every conversation — terse replies without politeness or filler, concise decision-focused completion reports, prominent user-attention warnings, robust reusable Python (logging, exception handling, edge-case guards, argparse, script shebang), and strict commit style (one short subject, no body or attribution trailers). Apply throughout each session unless explicitly overridden by repository-local instructions such as AGENTS.md.
+description: Mandatory baseline conventions for every conversation — terse replies without politeness or filler, concise decision-focused completion reports, prominent user-attention warnings, robust reusable Python (logging, exception handling, edge-case guards, argparse, script shebang), and strict commit style (one short subject, no body or attribution trailers). Apply throughout each session unless explicitly overridden by repository-local instructions such as AGENTS.md, or by the faur-org skill in faur organization repositories.
 ---
 
 # Agent Baseline
@@ -23,3 +23,6 @@ In short:
 - Commit with exactly one lowercase, imperative-mood subject of at most 80
   characters. Do not add a body unless explicitly requested. Never add
   `Signed-off-by`, `Co-Authored-By`, or other attribution trailers.
+- In faur organization repositories (origin under `github.com/faur-ai/`, or
+  `git config faur.org` true), the `faur-org` skill overrides this baseline
+  where they conflict, including the commit format.

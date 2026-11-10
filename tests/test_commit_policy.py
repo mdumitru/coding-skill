@@ -54,3 +54,39 @@ class CommitPolicyTests(unittest.TestCase):
         self.assertIn('lowercase', result.stderr)
         result = subprocess.run([sys.executable, str(HELPER), 'message', '--message', 'fix input\n\nbody', '--allow-body'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_faur_org_format_requires_conventional_subject_and_body(self) -> None:
+        valid = 'fix(auth): stop logging out users\n\nThe refresh handler dropped the refresh token.'
+        self.assertIsNone(policy.subject_error(valid, org=True))
+        self.assertIsNone(policy.subject_error('build(ci/docker): pin base image\n\nwhy\n', org=True))
+        for invalid in ('fix(auth): stop logging out users', 'fix: no scope\n\nwhy', 'chore(x): bad type\n\nwhy',
+                        'fix(auth):missing space\n\nwhy', 'fix(auth): no blank\nwhy', 'fix(auth): empty body\n\n',
+                        'Fix(auth): uppercase\n\nwhy', valid + '\n\nCo-Authored-By: Name'):
+            with self.subTest(invalid=invalid):
+                self.assertIsNotNone(policy.subject_error(invalid, org=True))
+
+    def test_faur_org_detection_from_origin_and_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+            self.assertFalse(policy.org_repo(repo))
+            for url, expected in (('git@github.com:faur-ai/athena.git', True), ('https://github.com/Faur-AI/athena', True),
+                                  ('ssh://git@github.com/faur-ai/athena.git', True), ('git@github.com:mdumitru/coding-skill.git', False),
+                                  ('https://evilgithub.com/faur-ai/athena', False), ('https://github.com/faur-ai-fork/athena', False)):
+                subprocess.run(['git', 'remote', 'remove', 'origin'], cwd=repo, capture_output=True)
+                subprocess.run(['git', 'remote', 'add', 'origin', url], cwd=repo, check=True)
+                with self.subTest(url=url):
+                    self.assertIs(policy.org_repo(repo), expected)
+            subprocess.run(['git', 'config', 'faur.org', 'false'], cwd=repo, check=True)
+            self.assertFalse(policy.org_repo(repo))
+            subprocess.run(['git', 'remote', 'remove', 'origin'], cwd=repo, check=True)
+            subprocess.run(['git', 'config', 'faur.org', 'true'], cwd=repo, check=True)
+            self.assertTrue(policy.org_repo(repo))
+            result = subprocess.run([sys.executable, str(HELPER), 'message', '--repo', str(repo), '--message', 'fix input'], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('faur org', result.stderr)
+            result = subprocess.run([sys.executable, str(HELPER), 'message', '--org', 'no', '--repo', str(repo), '--message', 'fix input'], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run(['git', 'config', 'faur.org', 'maybe'], cwd=repo, check=True)
+            with self.assertRaisesRegex(ValueError, 'faur.org'):
+                policy.org_repo(repo)

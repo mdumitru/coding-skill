@@ -230,6 +230,36 @@ class CompletionTests(unittest.TestCase):
             self.assertEqual(facts['pending'], [])
             self.assertIn(first_head[:7], report('example', markdown=True))
 
+    def test_faur_org_repo_commits_conventional_subject_with_wrapped_body(self) -> None:
+        from completion import audit, complete
+        from plan_file import validate_plan
+        run_git('config', 'faur.org', 'true', cwd=self.repo)
+        with working_directory(self.repo):
+            with self.assertRaisesRegex(PlanFileError, 'task-1: faur org commit subject'):
+                validate_plan('example', cwd=self.repo, runtime=True)
+            workflow.start('example', runner=['unused'])
+            with self.assertRaisesRegex(StateError, 'revise the plan before beginning'):
+                workflow.begin('example')
+        body = 'The fixture needs a change file. ' * 4
+        (self.plan.parent / 'org.md').write_text('# TODO: fixture\n- [ ] Task 1\n  - Task: task-1\n  - Commit: feat(fixture): add change file\n'
+                             f'  - Body: {body.strip()}\n  - Paths: ["*.txt"]\n  - Verify: ["{sys.executable}", "-c", "print(1)"]\n'
+                             '  - Done when: acceptance holds\n')
+        with working_directory(self.repo):
+            self.assertEqual(validate_plan('org', cwd=self.repo, runtime=True).tasks.pending, 1)
+            workflow.start('org', runner=['unused'])
+            workflow.begin('org')
+            (self.repo / 'change.txt').write_text('change\n')
+            complete('org')
+            message = workflow.git_output(self.repo, 'show', '-s', '--format=%B', 'HEAD')
+            self.assertTrue(message.startswith('feat(fixture): add change file\n\nThe fixture'))
+            self.assertTrue(all(len(line) <= 72 for line in message.splitlines()[2:]))
+            self.assertEqual(len(audit('org').records), 1)
+
+    def test_body_requires_commit_and_content(self) -> None:
+        for body in ('  - Body: why\n', '  - Commit: add file\n  - Body:  why \n'):
+            with self.subTest(body=body), self.assertRaisesRegex(PlanFileError, 'Body'):
+                workflow.parse_plan('# TODO: x\n- [ ] T\n' + body + '  - Done when: ok\n', is_faur=False)
+
     def test_verification_failure_and_mutation_leave_task_pending(self) -> None:
         from completion import complete
         for command in ('raise SystemExit(3)', 'from pathlib import Path; Path("mutation.txt").write_text("mutation")'):

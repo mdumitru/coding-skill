@@ -29,6 +29,12 @@ requires explicit Task, Commit, Paths, and at least one Verify per task and name
 missing fields. Only Verify and Evidence may repeat. Paths are repository-relative
 patterns; verification is a nonempty JSON argv array, never a shell string.
 `Commit:` is a single lowercase-leading subject of at most 80 characters.
+Optional one-line `Body:` follows `Commit:`; the runner commits it after a
+blank line, wrapped at 72 columns. Faur organization repositories (`git config
+faur.org` true, or origin under `github.com/faur-ai/`) require a
+`<type>(<scope>): <summary>` subject and a Body; `validate --runtime`, `begin`,
+and `complete` refuse pending tasks that do not conform. Elsewhere a Body is
+used only when the user explicitly asked for commit bodies.
 Imperative wording and semantic acceptance are evaluated by the agent.
 
 `next` returns the first pending typed task as JSON. `complete` delegates to the

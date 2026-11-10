@@ -4,7 +4,9 @@ Shared between Codex and Claude. Always in effect.
 
 Every rule in this document is mandatory. Repository-local instructions, such
 as `AGENTS.md` or `CLAUDE.md`, override this baseline when they explicitly
-conflict with it.
+conflict with it. In a faur organization repository (`git config faur.org` is
+true, or, with it unset, the origin remote is under `github.com/faur-ai/`), the
+`faur-org` skill also overrides this baseline where they conflict.
 
 ## Communication
 
@@ -108,7 +110,10 @@ Write fully typed Python (target Python 3.13):
 
 ## Commits
 
-Whenever committing, follow these rules exactly:
+Whenever committing, follow these rules exactly. In a faur organization
+repository, the `faur-org` commit format (`<type>(<scope>): <summary>` plus a
+required why-body) replaces the subject and body rules below; the TODO and
+trailer rules still apply.
 
 - Never, ever commit TODO files. Keep all files whose purpose is tracking TODO
   work out of Git history, regardless of their filename or location.
@@ -129,7 +134,9 @@ python3 <skill-dir>/scripts/commit_policy.py message --file <message-file>
 python3 <skill-dir>/scripts/commit_policy.py paths --repo <repository>
 ```
 
-These commands read only. Paths checks reject `_plans/` components and known
+These commands read only. `message` detects faur organization repositories from
+`--repo` (default: the current directory) and then requires the faur format;
+`--org yes|no` overrides detection. Paths checks reject `_plans/` components and known
 TODO Markdown filenames, including force-staged files. Repeat `--forbid` for
 additional repository patterns. Imperative mood and whether an arbitrarily
 named document tracks TODO work still require agent judgment. `--allow-body`

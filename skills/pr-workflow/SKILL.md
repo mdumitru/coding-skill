@@ -16,6 +16,8 @@ In short:
 - Title: for a single commit, its subject verbatim; for several, one concise
   lowercase imperative line of ≤80 chars. The tool writes the body itself as a
   bullet per commit subject. Never add attribution or "generated with" footers.
+- In faur organization repositories, titles use `<type>(<scope>): <summary>`
+  and the `faur-org` pre-PR checks run first.
 - Flags (`--dbranch`, `--draft`, `--reviewer`, `--assign-self`, `--new`,
   `--update`) only when the user asked for what they do.
 - On a non-zero exit — most often "the destination moved on, rebase needed" —

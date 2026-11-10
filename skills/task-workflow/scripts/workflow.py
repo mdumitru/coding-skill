@@ -14,7 +14,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from plan_file import (GitContext, Plan, PlanFileError, Task, git_context, git_output,
-                       Group, mark_group_complete, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
+                       Group, mark_group_complete, message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
+from policy import org_repo
 from state_io import StateError, atomic_write, plan_lock
 
 LOGGER = logging.getLogger('workflow')
@@ -359,6 +360,12 @@ def begin(slug: str, *, group_id: str | None = None, assignment: str | None = No
             return state
         if not clean(worktree) or in_progress(worktree):
             raise StateError('begin requires a clean worktree without Git operations in progress')
+        try:
+            error = message_error(task, org=org_repo(worktree))
+        except ValueError as exc:
+            raise StateError(str(exc)) from exc
+        if error:
+            raise StateError(f'{error}; revise the plan before beginning')
         state.active = ActiveTask(task.id, git_output(worktree, 'rev-parse', 'HEAD'))
         save(path, state)
         return state

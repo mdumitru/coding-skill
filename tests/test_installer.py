@@ -12,7 +12,7 @@ from pathlib import Path
 
 REPOSITORY = Path(__file__).parents[1]
 INSTALLER = REPOSITORY / "install.sh"
-ACTIVE_SKILLS = ("agent-baseline", "pr-workflow", "task-workflow", "worktree-workflow")
+ACTIVE_SKILLS = ("agent-baseline", "faur-org", "pr-workflow", "task-workflow", "worktree-workflow")
 RETIRED_SKILLS = ("plan-workflow", "execute-workflow")
 
 

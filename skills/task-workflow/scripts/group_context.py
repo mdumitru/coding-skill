@@ -30,6 +30,7 @@ class WorkerTask:
     done_when: str
     source_line: int
     instructions: str
+    body: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,7 +131,7 @@ def context(slug: str, group_id: str, assignment: str, *, previous_limit: int = 
     assert active and state.identity
     children = [t for t in plan.tasks if t.group_id == group_id and not t.completed]
     tasks = [WorkerTask(t.id, t.title, group_id, str(t.commit), t.paths, t.verify, t.done_when,
-                        t.line + 1, task_instructions(plan, t)) for t in children]
+                        t.line + 1, task_instructions(plan, t), t.body) for t in children]
     task_records = state.records[-previous_limit:] if previous_limit else []
     group_records = state.group_records[-previous_limit:] if previous_limit else []
     previous_tasks = [CompletionFact(str(r['task_id']), 'task', str(r['outcome']), str(r['end_head']), True)

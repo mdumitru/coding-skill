@@ -26,7 +26,10 @@ the children work together; group checkpoints do not create commits.
 Inside each group, indent independently verified commit tasks two spaces and
 their metadata four spaces. Every child needs a stable Task ID, imperative Commit
 subject, explicit JSON Paths patterns, one or more nonempty JSON Verify argv,
-and a subordinate Done when condition. Context boundaries and commit boundaries
+and a subordinate Done when condition. In a faur organization repository, the
+Commit is `<type>(<scope>): <summary>`, every child has a one-line `Body:`
+explaining why, and a `feat` or `fix` child includes its test in the same
+commit (see `plan-format.md`). Context boundaries and commit boundaries
 are independent. Keep the objective, settled decisions, cross-group constraints,
 and durable handoffs in `## Context and decisions`. Workers read relevant files
 themselves; do not rely on chat history or include investigation/test transcripts.

@@ -51,6 +51,16 @@ authorizes finish or a PR.
 At any point, warn me clearly about conflicts, failures, ambiguous state, or
 anything else that did not go smoothly or requires my attention.
 
+## Faur organization repositories
+
+A repository whose `git config faur.org` is true, or, with it unset, whose
+origin remote is under `github.com/faur-ai/`, is a faur organization
+repository. Before working in one, load the `faur-org` skill. Its rules
+override `agent-baseline` and my preferences here where they conflict —
+notably `<type>(<scope>): <summary>` commits with a why-body — and add its
+testing, documentation, and pre-PR requirements. `faur.org=false` opts a
+repository out.
+
 ## Pull requests
 
 Only when I explicitly ask for a PR: follow the `pr-workflow` skill. `faur pr`

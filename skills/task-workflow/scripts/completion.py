@@ -10,8 +10,8 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from plan_file import Plan, Task, successful_evidence, git_output, mark_complete, read_plan, replace_plan, resolve_plan
-from policy import forbidden_path, subject_error
+from plan_file import Plan, Task, commit_message, message_error, successful_evidence, git_output, mark_complete, read_plan, replace_plan, resolve_plan
+from policy import forbidden_path, org_repo, subject_error
 from state_io import StateError, plan_lock
 
 
@@ -128,7 +128,8 @@ def record_valid(path: Path, task: Task, record: dict[str, object]) -> None:
     elif isinstance(outcome, str):
         facts = commit_facts(path, outcome)
         parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
-        if (outcome != end_head or parent != record.get('start_head') or tree != record.get('tree') or message != task.commit or subject_error(message)):
+        if (outcome != end_head or parent != record.get('start_head') or tree != record.get('tree') or message != commit_message(task)
+                or subject_error(message, allow_body=task.body is not None)):
             raise StateError(f'task {task.id} recorded commit no longer matches transaction')
         guard(Changes(paths, [], [], ''), task)
     else:
@@ -215,7 +216,7 @@ def complete(slug: str, *, group_id: str | None = None, assignment: str | None =
                 if head != active.start_head:
                     facts = commit_facts(worktree, head)
                     parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
-                    if parent != active.start_head or tree != active.tree or message != task.commit or sorted(paths) != sorted(active.changes):
+                    if parent != active.start_head or tree != active.tree or message != commit_message(task) or sorted(paths) != sorted(active.changes):
                         raise StateError('HEAD changed beyond expected commit; preserve journal for review')
                     active.commit = head
                     active.phase = 'committed'
@@ -333,9 +334,12 @@ def complete(slug: str, *, group_id: str | None = None, assignment: str | None =
                     active.commit = head
                     runtime.save(path, state)
                     return finalize(slug, state, plan, record)
-                error = subject_error(str(task.commit))
+                try:
+                    error = message_error(task, org=org_repo(worktree))
+                except ValueError as exc:
+                    raise StateError(str(exc)) from exc
                 if error:
-                    raise StateError(error)
+                    raise StateError(f'{error}; revise the plan')
                 # Stage explicit known paths only. -- handles option-like filenames.
                 to_stage = [p for p in changes.paths if p not in changes.staged]
                 if to_stage:
@@ -348,14 +352,14 @@ def complete(slug: str, *, group_id: str | None = None, assignment: str | None =
                 active.changes = changes.paths
                 active.phase = 'committing'
                 runtime.save(path, state)
-            result = subprocess.run(['git', 'commit', '-m', str(task.commit)], cwd=worktree, capture_output=True, text=True)
+            result = subprocess.run(['git', 'commit', '-m', commit_message(task)], cwd=worktree, capture_output=True, text=True)
             if result.returncode:
                 active.commit_failed = True
                 raise StateError(f'commit failed; pending task and staged work retained: {result.stderr.strip()}')
             commit = git_output(worktree, 'rev-parse', 'HEAD')
             facts = commit_facts(worktree, commit)
             parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
-            if parent != active.start_head or tree != active.tree or message != task.commit or sorted(paths) != sorted(active.changes):
+            if parent != active.start_head or tree != active.tree or message != commit_message(task) or sorted(paths) != sorted(active.changes):
                 raise StateError('commit hook changed the expected commit; inspect journal')
             active.commit = commit
             active.phase = 'committed'

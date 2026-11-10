@@ -9,20 +9,21 @@ import logging
 import re
 import subprocess
 import sys
+import textwrap
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 # Permit direct execution and importlib loading without another installed skill.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from state_io import StateError, atomic_write, plan_lock
-from policy import subject_error
+from policy import org_repo, subject_error
 
 LOGGER = logging.getLogger('plan-file')
 SLUG_RE = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
 HASH_RE = re.compile(r'^[0-9a-f]{40}(?:[0-9a-f]{24})?$')
 CHECKBOX = re.compile(r'^- \[([ xX])\] (\S.*)$')
-METADATA = re.compile(r'^(  |    )- (Group|Task|Commit|Paths|Verify|Evidence|Outcome):\s*(.*)$')
-RESERVED = re.compile(r'^\s*(?:-\s*)?(Group|Task|Commit|Paths|Verify|Evidence|Outcome|Done when|Worktree|Launch worktree|Launch branch):', re.I)
+METADATA = re.compile(r'^(  |    )- (Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome):\s*(.*)$')
+RESERVED = re.compile(r'^\s*(?:-\s*)?(Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome|Done when|Worktree|Launch worktree|Launch branch):', re.I)
 
 
 class PlanFileError(Exception):
@@ -59,6 +60,7 @@ class Task:
     outcome: str | None
     group_id: str | None = None
     indent: int = 0
+    body: str | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +290,9 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
         commit = fields.get('Commit', [None])[0]
         if commit is not None and (error := subject_error(commit)):
             raise PlanFileError(error)
+        body = fields.get('Body', [None])[0]
+        if body is not None and (commit is None or not body.strip() or body != body.strip()):
+            raise PlanFileError(f'Body on task line {start + 1} must be nonempty, unpadded, and accompany Commit')
         raw_paths = fields.get('Paths', [''])[0]
         legacy_paths = raw_paths and not raw_paths.startswith('[') and 'Commit' not in fields and 'Verify' not in fields
         paths = json_strings(raw_paths, 'Paths') if raw_paths and not legacy_paths else []
@@ -297,7 +302,7 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
         if outcome is not None and outcome != 'no-change' and not HASH_RE.fullmatch(outcome):
             raise PlanFileError('Outcome requires a full commit hash or no-change')
         task = Task(item_id, match[2], completed, start, end, 'Task' in fields,
-                    done[0], commit, paths, verify, evidence, outcome, current.id if current else None, indent)
+                    done[0], commit, paths, verify, evidence, outcome, current.id if current else None, indent, body)
         if runtime:
             missing = [key for key, present in [('Task', task.explicit_id), ('Commit', commit), ('Paths', paths), ('Verify', verify)] if not present]
             if missing:
@@ -342,6 +347,19 @@ def successful_evidence(verify: list[list[str]], evidence: list[dict[str, object
     return bool(verify) and len(verify) == len(evidence) and all(
         type(item.get('exit_code')) is int and item.get('exit_code') == 0 and item.get('argv') == argv
         for argv, item in zip(verify, evidence))
+
+
+def commit_message(task: Task) -> str:
+    """The exact message the runner commits: subject, then the body wrapped at 72 columns."""
+    if task.body is None:
+        return str(task.commit)
+    body = textwrap.fill(task.body, 72, break_long_words=False, break_on_hyphens=False)
+    return f'{task.commit}\n\n{body}'
+
+
+def message_error(task: Task, *, org: bool) -> str | None:
+    error = subject_error(commit_message(task), allow_body=task.body is not None, org=org)
+    return f'task {task.id}: {error}' if error else None
 
 
 def read_plan(path: Path, context: GitContext, *, runtime: bool = False) -> Plan:
@@ -414,6 +432,14 @@ def mark_group_complete(plan: Plan, group_id: str, evidence: list[dict[str, obje
 def validate_plan(slug: str, *, cwd: Path | None = None, runtime: bool = False) -> ValidationResult:
     path, context = resolve_plan(slug, cwd=cwd)
     plan = read_plan(path, context, runtime=runtime)
+    if runtime:
+        try:
+            org = org_repo(cwd or Path.cwd())
+        except (OSError, ValueError) as exc:
+            raise PlanFileError(str(exc)) from exc
+        errors = [e for t in plan.tasks if not t.completed and (e := message_error(t, org=org))]
+        if errors:
+            raise PlanFileError('; '.join(errors))
     completed = sum(t.completed for t in plan.tasks)
     groups_done = sum(g.completed for g in plan.groups)
     return ValidationResult(str(path), context.is_faur, plan.worktree, TaskCounts(len(plan.tasks), len(plan.tasks) - completed, completed), TaskCounts(len(plan.groups), len(plan.groups) - groups_done, groups_done))
