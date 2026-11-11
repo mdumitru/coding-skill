@@ -77,6 +77,21 @@ print_warning() {
 Use the warning label and footer only when something actually needs the user's
 attention. The footer is required in addition to the label before the issue.
 
+## Local Environment
+
+Before running any check, test, linter, build, commit, PR, `faur` command, or
+workflow runner, source the local environment in that same shell invocation.
+Shell state does not persist between tool calls, so sourcing in an earlier call
+does not count.
+
+- The local environment is every one of these files that exists, sourced in
+  this order: the worktree's `.envrc`, `.env`, `.venv/bin/activate`, then the
+  same files in the faur workspace `_shared/` directory.
+- Export `.env` assignments: `set -a; . ./.env; set +a`.
+- Chain the command after sourcing, e.g. `. ./.venv/bin/activate && make test`.
+- If sourcing fails, do not proceed; raise a user-attention warning.
+- If no such file exists, proceed without one.
+
 ## Python Code
 
 When writing Python code, write robust, reusable code instead of quick

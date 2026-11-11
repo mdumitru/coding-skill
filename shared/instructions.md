@@ -55,6 +55,15 @@ authorizes finish or a PR.
 At any point, warn me clearly about conflicts, failures, ambiguous state, or
 anything else that did not go smoothly or requires my attention.
 
+## Local environment
+
+Before running any check, test, linter, build, commit, PR, `faur` command, or
+workflow runner, source the local environment in that same shell invocation —
+shell state does not persist between tool calls. The local environment is
+every one of these that exists, worktree first, then the workspace `_shared/`:
+`.envrc`, `.env`, `.venv/bin/activate`. Use `set -a; . <file>; set +a` for
+`.env` files. If sourcing fails, stop and warn me instead of proceeding.
+
 ## Faur organization repositories
 
 A repository whose `git config faur.org` is true, or, with it unset, whose

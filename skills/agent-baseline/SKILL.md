@@ -18,6 +18,9 @@ In short:
   implementation details.
 - Clearly label anything needing user attention and end that response with the
   fixed warning footer defined in the baseline.
+- Before any check, test, build, commit, PR, or `faur`/workflow command,
+  source the local environment in the same shell invocation, as defined in
+  the baseline.
 - Write robust, reusable Python; defer to the current repo's conventions.
 - Never, ever commit TODO files or otherwise include them in Git history.
 - Commit with exactly one lowercase, imperative-mood subject of at most 80
