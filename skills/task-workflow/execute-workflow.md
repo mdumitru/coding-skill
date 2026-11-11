@@ -102,5 +102,6 @@ successful ordered evidence, intact commit ancestry, clean matching identity,
 every required group checkpoint, and no unresolved transaction. Report the canonical path, branch, and actual
 commits from recorded facts. Stop without pushing, integrating, or removing
 the task. Only a later exact `finish` or `finish in <branch>` authorizes finish;
-a PR still requires a separate explicit request. Do not install into live
+a PR still requires a separate explicit request, and a PR of the unfinished
+task worktree removes it afterwards through the `worktree-workflow` skill. Do not install into live
 harnesses as part of verification.

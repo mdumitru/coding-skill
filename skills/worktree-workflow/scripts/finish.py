@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Finish a faur task: context, dry-run, owned preview teardown, then the real faur finish.
 
+With --remove (a task already shipped as a PR), the faur step is
+`faur worktree remove` instead: the worktree goes away without integration.
+
 Self-contained by design: it reads the documented generic runtime records and
 hostname registry itself and never imports another skill. A teardown failure
 blocks the real finish and keeps the worktree and its recovery state.
@@ -221,8 +224,12 @@ def task_facts(runner: list[str], cwd: Path, name: str) -> TaskFacts:
     return TaskFacts(name, str(task_id), resolved, Path(root), str(common))
 
 
-def faur_finish(runner: list[str], cwd: Path, name: str, branch: str | None, *, dry_run: bool) -> str:
-    args = ['finish', name, *(['--branch', branch] if branch else []), *(['--dry-run'] if dry_run else [])]
+def faur_finish(runner: list[str], cwd: Path, name: str, branch: str | None, *, dry_run: bool, remove: bool = False) -> str:
+    """Run faur finish, or faur remove (no integration; safe branch delete) for a task shipped as a PR."""
+    if remove:
+        args = ['remove', name, *(['--dry-run'] if dry_run else [])]
+    else:
+        args = ['finish', name, *(['--branch', branch] if branch else []), *(['--dry-run'] if dry_run else [])]
     result = run_faur(runner, cwd, *args)
     output = bounded((result.stdout + result.stderr).strip())
     if result.returncode:
@@ -355,23 +362,26 @@ def teardown(task: TaskFacts, directory: Path, record: Record, *, timeout: float
         return {'runtime_id': record.runtime_id, 'plan_slug': record.plan_slug, 'result': 'torn down', 'duration_seconds': round(time.monotonic() - started, 3)}
 
 
-def finish(name: str, *, branch: str | None, runner: list[str], dry_run: bool = False, timeout: float = DEFAULT_TIMEOUT) -> dict[str, object]:
+def finish(name: str, *, branch: str | None, runner: list[str], dry_run: bool = False, timeout: float = DEFAULT_TIMEOUT,
+           remove: bool = False) -> dict[str, object]:
+    if remove and branch:
+        raise FinishError('--remove does not integrate, so it takes no --branch')
     cwd = Path.cwd()
     task = task_facts(runner, cwd, name)
     records = owned_records(task)
-    preflight = faur_finish(runner, cwd, name, branch, dry_run=True)
+    preflight = faur_finish(runner, cwd, name, branch, dry_run=True, remove=remove)
     report: dict[str, object] = {'task': name, 'task_id': task.task_id, 'worktree': str(task.path), 'branch': branch,
-                                 'dry_run': dry_run, 'preflight': preflight,
+                                 'mode': 'remove' if remove else 'finish', 'dry_run': dry_run, 'preflight': preflight,
                                  'previews': [{'runtime_id': r.runtime_id, 'plan_slug': r.plan_slug, 'phase': r.phase} for _, r in records]}
     if dry_run:
         report['teardown'] = 'not run during dry-run'
         return report
     report['teardown'] = [teardown(task, directory, record, timeout=timeout) for directory, record in records]
-    report['finish'] = faur_finish(runner, cwd, name, branch, dry_run=False)
+    report['finish'] = faur_finish(runner, cwd, name, branch, dry_run=False, remove=remove)
     if task.path.exists():
-        raise FinishError(f'faur finish reported success but {task.path} still exists; runtime records retained')
+        raise FinishError(f'faur {"remove" if remove else "finish"} reported success but {task.path} still exists; runtime records retained')
     for directory, _ in records:
-        # Cleanup state is discarded only after verified integration and removal.
+        # Cleanup state is discarded only after verified removal (and integration, for finish).
         if not directory.is_symlink() and directory.parent == task.root / FAUR_RUNS:
             shutil.rmtree(directory)
     return report
@@ -381,6 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('name', help='task worktree name returned by faur creation')
     parser.add_argument('--branch', help='destination for exact "finish in <branch>"')
+    parser.add_argument('--remove', action='store_true', help='remove without integrating (task already shipped as a PR)')
     parser.add_argument('--dry-run', action='store_true', help='context and faur preflight only; no teardown')
     parser.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')
     parser.add_argument('--timeout', type=float, default=DEFAULT_TIMEOUT, help='seconds per teardown')
@@ -394,7 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         runner = json.loads(args.faur_argv)
         if not isinstance(runner, list) or not runner or any(not isinstance(x, str) or not x for x in runner):
             raise FinishError('--faur-argv requires a nonempty JSON array of strings')
-        print(json.dumps(finish(args.name, branch=args.branch, runner=runner, dry_run=args.dry_run, timeout=args.timeout), sort_keys=True))
+        print(json.dumps(finish(args.name, branch=args.branch, runner=runner, dry_run=args.dry_run, timeout=args.timeout,
+                                remove=args.remove), sort_keys=True))
         return 0
     except (FinishError, OSError, ValueError) as exc:
         LOGGER.error('%s', bounded(str(exc)))

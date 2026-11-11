@@ -41,7 +41,7 @@ elif args[0] == 'context':
         print(json.dumps({'schema_version': 1, 'command': 'context', 'ok': False, 'error': 'worktree missing'}))
         sys.exit(1)
     print(json.dumps(config['context']))
-elif args[0] == 'finish':
+elif args[0] in ('finish', 'remove'):
     dry = '--dry-run' in args
     record = Path(config['record'])
     entry['record_phase'] = json.loads(record.read_text())['phase'] if record.exists() else None
@@ -134,7 +134,7 @@ class FinishTestCase(PreviewTestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def finish_calls(self) -> list[list[str]]:
-        return [e['args'] for e in self.faur_log() if e['args'][0] == 'finish']
+        return [e['args'] for e in self.faur_log() if e['args'][0] in ('finish', 'remove')]
 
     def record(self) -> dict[str, object]:
         return json.loads((self.runs / 'runtime.json').read_text())
@@ -183,6 +183,29 @@ class FinishOrderTests(FinishTestCase):
         result = self.run_finish('--branch', 'develop')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.finish_calls(), [['finish', 'example-2', '--branch', 'develop', '--dry-run'], ['finish', 'example-2', '--branch', 'develop']])
+
+    def test_remove_tears_down_then_removes_without_integrating(self) -> None:
+        self.start_preview()
+        result = self.run_finish('--remove')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['mode'], report['teardown'][0]['result']), ('remove', 'torn down'))
+        self.assertEqual(self.finish_calls(), [['remove', 'example-2', '--dry-run'], ['remove', 'example-2']])
+        real = [e for e in self.faur_log() if e['args'] == ['remove', 'example-2']][0]
+        self.assertEqual((real['record_phase'], real['running']), ('torn-down', False))
+        self.assertFalse(self.task.exists())
+        self.assertFalse(self.runs.exists())
+
+    def test_remove_dry_run_and_branch_conflict(self) -> None:
+        self.start_preview()
+        dry = self.run_finish('--remove', '--dry-run')
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertEqual(self.finish_calls(), [['remove', 'example-2', '--dry-run']])
+        self.assertEqual(calls(self.state_dir, 'stop'), [])
+        conflict = self.run_finish('--remove', '--branch', 'develop')
+        self.assertEqual(conflict.returncode, 2)
+        self.assertIn('takes no --branch', conflict.stderr)
+        self.assertTrue(self.task.exists())
 
     def test_no_preview_finishes_normally(self) -> None:
         result = self.run_finish()

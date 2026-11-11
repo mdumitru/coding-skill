@@ -44,7 +44,11 @@ skill: its wrapper runs faur's dry-run, tears down the task's repository
 previews, and only then runs `faur worktree finish`. A teardown failure blocks
 finish and keeps the worktree. Faur uses its recorded launch destination and
 verifies integration before removing the worktree and deleting its local task
-branch; it leaves remote branches untouched. A run request creates at most a
+branch; it leaves remote branches untouched. When I ask for a PR of an
+unfinished `execute:` task worktree instead, the PR replaces finish: once
+`faur pr` succeeds, the same wrapper's `--remove` mode tears down the task's
+previews and removes the worktree without integrating, unless I say to keep
+it. A run request creates at most a
 worktree for an existing branch; it never creates a branch, commits, or
 authorizes finish or a PR.
 
@@ -67,5 +71,6 @@ Only when I explicitly ask for a PR: follow the `pr-workflow` skill. `faur pr`
 does the work — the agent's job is to synthesize the title and call the tool
 from the worktree holding the branch. Never push, rebase, or run `gh` by hand,
 and never open a PR unprompted. If the tool stops (usually: the destination
-moved on and a rebase is needed), relay its message and wait for me. Never put
+moved on and a rebase is needed), relay its message and wait for me; a failed
+PR never removes a worktree. Never put
 attribution or "generated with" footers in a PR.

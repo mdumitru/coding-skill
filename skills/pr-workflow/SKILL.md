@@ -23,3 +23,7 @@ In short:
 - On a non-zero exit — most often "the destination moved on, rebase needed" —
   stop, relay the message, and wait. Do not rebase or force anything through.
 - Report the PR URL and surface every warning the tool printed.
+- PR of an unfinished `execute:` task worktree (the user skipped `finish`):
+  once `faur pr` succeeds, the same request also removes that worktree through
+  the `worktree-workflow` finish wrapper's `--remove` mode — previews torn
+  down, no integration. A failed PR or `--dry-run` keeps it.

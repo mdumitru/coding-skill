@@ -10,7 +10,7 @@ Skills here:
 | --- | --- |
 | `agent-baseline` | always on: succinct replies, robust typed Python, commit style |
 | `faur-org` | faur organization repositories (origin under `github.com/faur-ai/`, or `git config faur.org true`): org guidelines that override `agent-baseline` |
-| `worktree-workflow` | work in place on the contextual [faur-git](https://github.com/faur-ai/faur-git) branch; `execute:` task worktrees are explicitly `finish`ed into an integration worktree after tearing down their previews |
+| `worktree-workflow` | work in place on the contextual [faur-git](https://github.com/faur-ai/faur-git) branch; `execute:` task worktrees are explicitly `finish`ed into an integration worktree after tearing down their previews, or removed after an explicit PR straight from the task branch |
 | `task-workflow` | a message containing the exact keyword `plan:`, `execute:`, or `run:` |
 
 ## Install
@@ -235,4 +235,7 @@ An exact `finish` or `finish in <branch>` goes through
 `skills/worktree-workflow/scripts/finish.py`: faur context, faur dry-run,
 owned preview teardown, then the real faur finish. Dry-run never tears down;
 any teardown failure blocks the real finish and keeps the worktree and its
-recovery state. PR and finish authorization are otherwise unchanged.
+recovery state. An explicit PR of an unfinished `execute:` task worktree
+replaces finish: after `faur pr` succeeds, `finish.py <task> --remove` tears
+down the task's previews and runs `faur worktree remove` (no integration).
+PR and finish authorization are otherwise unchanged.

@@ -44,7 +44,9 @@ Commit and verify in the contextual worktree. Refresh its context and report
 actual path, branch, clean/dirty state, and commits. For execute runs, use the
 runner's audit/report; ordinary changes use faur context and Git read-only checks.
 Stop. Never push, open a PR, integrate, remove a worktree, or delete branches
-without the corresponding explicit request. A PR invokes the pr-workflow skill.
+without the corresponding explicit request. A PR invokes the pr-workflow skill;
+a PR of an unfinished `execute:` task worktree also removes it afterwards (see
+below).
 
 ## Exact finish authorization
 
@@ -103,6 +105,26 @@ so finish those with faur directly only when they have no previews:
 faur worktree finish <name> --dry-run
 faur worktree finish <name>
 ```
+
+## Removal after a PR
+
+An explicit PR request on an `execute:` task worktree that was never finished
+replaces finish: the work ships through the PR, not through local integration.
+Only after `faur pr` succeeded with a PR URL (never under `--dry-run`), and
+unless the user asked to keep the worktree, run the same wrapper in remove
+mode:
+
+```sh
+python3 <worktree-workflow-dir>/scripts/finish.py <task-name> --remove --dry-run
+python3 <worktree-workflow-dir>/scripts/finish.py <task-name> --remove
+```
+
+Steps 1, 2, and 4 are unchanged; steps 3 and 5 run `faur worktree remove
+<task-name>` (dry-run, then real) instead of finish, and `--branch` is
+rejected. Faur refuses uncommitted or unsafe untracked files, archives the task
+record as removed, and safe-deletes the local branch: deleted when the push
+left it matching its upstream, otherwise kept with a warning — never add
+`--force`. A failure keeps the worktree and the open PR; relay and wait.
 
 ## Other explicitly requested operations
 

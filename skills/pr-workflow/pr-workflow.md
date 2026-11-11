@@ -93,3 +93,30 @@ exact `git rebase origin/<dbranch>` to run and refuses to continue — do not ru
 that rebase yourself, do not force anything through, do not open the PR another
 way. The same goes for a dirty worktree, a detached HEAD, a missing `origin`,
 or `gh` not being authenticated: report and wait.
+
+## 6. Remove a shipped task worktree
+
+The usual flow is `execute:` → `finish` → PR from the integration branch. When
+the user instead asks for a PR straight from an `execute:` task worktree that
+was never finished — `faur worktree context <name> --json` reports a valid task
+record — the PR request also authorizes removing that worktree once the PR is
+open. Only after `faur pr` exits 0 with a PR URL (not under `--dry-run`), run
+the `worktree-workflow` skill's finish wrapper in remove mode, by absolute
+path, from another worktree of the workspace:
+
+```sh
+python3 <worktree-workflow-dir>/scripts/finish.py <task-name> --remove --dry-run
+python3 <worktree-workflow-dir>/scripts/finish.py <task-name> --remove
+```
+
+It tears down the task's repository previews, then runs `faur worktree
+remove`: no integration into the launch branch, the worktree directory goes,
+and the task record is archived as removed. Faur safe-deletes the local branch
+— it succeeds when the push left it matching its upstream, otherwise faur keeps
+the branch and warns; never add `--force`. Remote branches are untouched.
+
+Never remove the launch worktree, a non-task worktree, or one the user wants
+to keep ("PR it but keep the worktree"). If the dry-run or teardown fails, or
+faur refuses (uncommitted or untracked files), the PR stays open and the
+worktree stays: relay the message and wait. Report the PR URL and the removal
+result together.

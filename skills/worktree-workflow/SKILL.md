@@ -22,3 +22,6 @@ Follow `worktree-workflow.md` for the deterministic lifecycle. In short:
   performs and verifies integration, removes the worktree, and deletes the
   verified local task branch while leaving remote branches untouched. A
   preview teardown failure blocks the real finish.
+- An explicit PR of an unfinished `execute:` task worktree replaces finish:
+  after `faur pr` succeeds, `scripts/finish.py <task> --remove` tears down the
+  task's previews and runs `faur worktree remove` without integrating.
