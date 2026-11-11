@@ -94,14 +94,34 @@ that rebase yourself, do not force anything through, do not open the PR another
 way. The same goes for a dirty worktree, a detached HEAD, a missing `origin`,
 or `gh` not being authenticated: report and wait.
 
-## 6. Remove a shipped task worktree
+## 6. Delete the local `--new` branch
+
+`--new` — passed explicitly, or implied when the source branch is the
+destination (the tool then says it is "opening the PR from a new branch") —
+creates a local `<user>/pr-<first>-<last>` (or `<user>/pr-<sha>`) branch, never
+checks it out, and pushes it with upstream tracking. Once `faur pr` exits 0
+with a PR URL (not under `--dry-run`), delete that local branch, taking its
+exact name from the tool's "Creating branch …", "Reusing existing branch …",
+or "Pushing … to origin" line:
+
+```sh
+git branch -d <user>/pr-…
+```
+
+Use only `-d`: Git allows it because the branch matches its pushed upstream.
+If it refuses (not pushed, or checked out somewhere), keep the branch and warn;
+never fall back to `-D`. Never delete the source branch this way, and leave
+the remote branch alone — the PR needs it. Report the deletion with the PR URL.
+
+## 7. Remove a shipped task worktree
 
 The usual flow is `execute:` → `finish` → PR from the integration branch. When
 the user instead asks for a PR straight from an `execute:` task worktree that
 was never finished — `faur worktree context <name> --json` reports a valid task
 record — the PR request also authorizes removing that worktree once the PR is
 open. Only after `faur pr` exits 0 with a PR URL (not under `--dry-run`), run
-the `worktree-workflow` skill's finish wrapper in remove mode, by absolute
+the `worktree-workflow` skill's finish wrapper in remove mode (after step 6,
+when `--new` was used), by absolute
 path, from another worktree of the workspace:
 
 ```sh

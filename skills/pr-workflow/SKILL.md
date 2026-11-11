@@ -23,6 +23,9 @@ In short:
 - On a non-zero exit — most often "the destination moved on, rebase needed" —
   stop, relay the message, and wait. Do not rebase or force anything through.
 - Report the PR URL and surface every warning the tool printed.
+- After a successful `--new` run (explicit, or implied because the source is
+  the destination), delete the local `<user>/pr-…` branch the tool created with
+  `git branch -d` — never `-D`. The pushed remote branch stays.
 - PR of an unfinished `execute:` task worktree (the user skipped `finish`):
   once `faur pr` succeeds, the same request also removes that worktree through
   the `worktree-workflow` finish wrapper's `--remove` mode — previews torn

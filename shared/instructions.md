@@ -72,5 +72,6 @@ does the work — the agent's job is to synthesize the title and call the tool
 from the worktree holding the branch. Never push, rebase, or run `gh` by hand,
 and never open a PR unprompted. If the tool stops (usually: the destination
 moved on and a rebase is needed), relay its message and wait for me; a failed
-PR never removes a worktree. Never put
+PR never removes a worktree. After a successful `--new` PR, delete the local
+`<user>/pr-…` branch it created with `git branch -d` (never `-D`). Never put
 attribution or "generated with" footers in a PR.
