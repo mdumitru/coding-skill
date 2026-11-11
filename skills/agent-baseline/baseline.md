@@ -84,13 +84,14 @@ workflow runner, source the local environment in that same shell invocation.
 Shell state does not persist between tool calls, so sourcing in an earlier call
 does not count.
 
-- The local environment is every one of these files that exists, sourced in
-  this order: the worktree's `.envrc`, `.env`, `.venv/bin/activate`, then the
-  same files in the faur workspace `_shared/` directory.
-- Export `.env` assignments: `set -a; . ./.env; set +a`.
+- The local environment is only `.venv/bin/activate` in the worktree the
+  command runs in. No other env file is sourced.
+- An `execute:` task worktree without its own `.venv` reuses the `main`
+  worktree's `.venv/bin/activate`. Create a separate venv in the task worktree
+  only when the task changes its dependencies.
 - Chain the command after sourcing, e.g. `. ./.venv/bin/activate && make test`.
 - If sourcing fails, do not proceed; raise a user-attention warning.
-- If no such file exists, proceed without one.
+- If no applicable `.venv` exists, proceed without one.
 
 ## Python Code
 

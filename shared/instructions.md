@@ -60,9 +60,10 @@ anything else that did not go smoothly or requires my attention.
 Before running any check, test, linter, build, commit, PR, `faur` command, or
 workflow runner, source the local environment in that same shell invocation —
 shell state does not persist between tool calls. The local environment is
-every one of these that exists, worktree first, then the workspace `_shared/`:
-`.envrc`, `.env`, `.venv/bin/activate`. Use `set -a; . <file>; set +a` for
-`.env` files. If sourcing fails, stop and warn me instead of proceeding.
+only the current worktree's `.venv/bin/activate`, when it exists. An
+`execute:` task worktree without its own `.venv` reuses the `main` worktree's;
+give it a separate venv only when the task changes its dependencies. If
+sourcing fails, stop and warn me instead of proceeding.
 
 ## Faur organization repositories
 
