@@ -69,7 +69,9 @@ When asked to open a PR, check before calling `faur pr`:
 1. pre-commit hooks, unit tests, and e2e tests pass;
 2. accuracy and performance results are current where the change affects them;
 3. at most 2000 changed lines excluding docs and tests, e.g.
-   `git diff --shortstat origin/<dbranch>...HEAD -- . ':!docs' ':!tests'`;
+   `git diff --shortstat origin/<dbranch>...HEAD -- . ':!docs' ':!tests'`,
+   where `<dbranch>` is the PR destination as `pr-workflow` resolves it (the
+   remote's default branch unless the user named one, never assumed `main`);
 4. the docs contain the steps an AI agent needs to test the feature;
 5. an AI validation pass, where an agent tests the feature and looks for
    problems, has run.

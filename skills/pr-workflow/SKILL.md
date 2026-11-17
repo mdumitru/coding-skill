@@ -13,6 +13,8 @@ In short:
   `git push`, `git rebase`, `gh pr create`, or `gh pr edit` yourself.
 - Run it from the worktree holding the branch — it reads the current branch.
   If `faur-pr` is not installed, stop; do not fall back to `gh` by hand.
+- Destination: the branch the user named, else the remote's default branch
+  from `git ls-remote --symref origin HEAD` — never assume `main`.
 - Title: for a single commit, its subject verbatim; for several, one concise
   lowercase imperative line of ≤80 chars. The tool writes the body itself as a
   bullet per commit subject. Never add attribution or "generated with" footers.

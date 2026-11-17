@@ -30,15 +30,26 @@ Do not fall back to opening the PR by hand with `gh`.
 
 ## 3. Synthesize the title
 
+`<dbranch>` is the destination the user named; otherwise it is the remote's
+default branch, which is what `faur pr` targets without `--dbranch`. Ask the
+remote, because the cached `origin/HEAD` is set at clone time and never
+refreshed — a repository that integrates on `develop` still has a `main`:
+
+```sh
+git ls-remote --symref origin HEAD   # first line: ref: refs/heads/<dbranch>  HEAD
+```
+
+Never assume `main`. If the remote cannot be reached, stop and report it: the
+tool cannot fetch either.
+
 Read the commits the branch adds on top of the destination:
 
 ```sh
 git log --reverse --format='%s' origin/<dbranch>..HEAD
 ```
 
-`<dbranch>` is `main` unless the user named another destination. The remote
-ref may be stale at this point — that is fine, the list is only for wording the
-title; the tool re-fetches before it does anything real.
+The remote ref may be stale at this point — that is fine, the list is only for
+wording the title; the tool re-fetches before it does anything real.
 
 - **One commit** — use its subject verbatim as the title.
 - **Several commits** — one concise line covering what the branch does as a
