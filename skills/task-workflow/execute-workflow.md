@@ -72,7 +72,9 @@ python3 <task-workflow-dir>/scripts/workflow.py complete <slug>
 
 The helper checks paths/message policy, executes Verify argv arrays without a
 shell, detects verification mutations and partial staging, stages only allowed
-changes, commits once, and writes progress with evidence. It handles verified
+changes, commits once, and writes progress with evidence. Squash-group children
+skip verification and hooks; their group verifies and commits once (see
+`plan-format.md`). It handles verified
 no-change outcomes. Do not pre-mark checkboxes, stage the plan, or manually
 commit runner-managed tasks. On a failure, preserve pending state and relay
 its diagnostic. Retry complete to reconcile a journaled matching commit after

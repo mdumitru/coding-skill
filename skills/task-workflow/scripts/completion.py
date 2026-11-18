@@ -10,7 +10,8 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from plan_file import Plan, Task, commit_message, message_error, successful_evidence, git_output, mark_complete, read_plan, replace_plan, resolve_plan
+from plan_file import (Group, Plan, Task, commit_message, group_message, message_error, squash_child,
+                       successful_evidence, git_output, mark_complete, read_plan, replace_plan, resolve_plan)
 from policy import forbidden_path, org_repo, subject_error
 from state_io import StateError, plan_lock
 
@@ -79,6 +80,8 @@ def guard(changes: Changes, task: Task, *, allow_partial: bool = False) -> None:
 
 
 def evidence_valid(task: Task, evidence: object) -> bool:
+    if squash_child(task) and not task.verify:
+        return evidence == []
     return (isinstance(evidence, list) and len(evidence) == len(task.verify)
             and all(isinstance(item, dict) and type(item.get('exit_code')) is int and item.get('exit_code') == 0 and item.get('argv') == argv
                     for item, argv in zip(evidence, task.verify)))
@@ -113,13 +116,18 @@ def commit_facts(path: Path, commit: str) -> CommitFacts:
         raise StateError(f'cannot inspect recorded commit {commit}: {exc}') from exc
 
 
-def record_valid(path: Path, task: Task, record: dict[str, object]) -> None:
+def record_valid(path: Path, task: Task, record: dict[str, object], *, squashed: bool = False) -> None:
+    """Check one child record; a squashed WIP commit is replaced by its group commit, so skip its ancestry."""
     if record.get('task_id') != task.id or not evidence_valid(task, record.get('evidence')):
         raise StateError(f'task {task.id} lacks complete successful verification records')
     outcome = record.get('outcome')
     end_head = record.get('end_head')
     if not isinstance(end_head, str):
         raise StateError(f'task {task.id} has no recorded HEAD')
+    if squashed:
+        if outcome != 'no-change' and outcome != end_head:
+            raise StateError(f'squashed task {task.id} record is inconsistent')
+        return
     if subprocess.run(['git', 'merge-base', '--is-ancestor', end_head, 'HEAD'], cwd=path, capture_output=True).returncode:
         raise StateError(f'task {task.id} commit ancestry was rewritten')
     if outcome == 'no-change':
@@ -129,7 +137,7 @@ def record_valid(path: Path, task: Task, record: dict[str, object]) -> None:
         facts = commit_facts(path, outcome)
         parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
         if (outcome != end_head or parent != record.get('start_head') or tree != record.get('tree') or message != commit_message(task)
-                or subject_error(message, allow_body=task.body is not None)):
+                or (not squash_child(task) and subject_error(message, allow_body=task.body is not None))):
             raise StateError(f'task {task.id} recorded commit no longer matches transaction')
         guard(Changes(paths, [], [], ''), task)
     else:
@@ -146,6 +154,8 @@ def import_completed(path: Path, plan: Plan) -> list[dict[str, object]]:
             continue
         if saw_pending:
             raise StateError('completed task occurs after a pending task')
+        if squash_child(task):
+            raise StateError(f'completed squash child {task.id} cannot be adopted without its original execution journal')
         if not task.outcome or task.outcome == 'no-change' or not evidence_valid(task, task.evidence):
             raise StateError(f'completed task {task.id} requires a commit Outcome and matching Evidence before startup')
         facts = commit_facts(path, task.outcome)
@@ -352,7 +362,9 @@ def complete(slug: str, *, group_id: str | None = None, assignment: str | None =
                 active.changes = changes.paths
                 active.phase = 'committing'
                 runtime.save(path, state)
-            result = subprocess.run(['git', 'commit', '-m', commit_message(task)], cwd=worktree, capture_output=True, text=True)
+            # Squash children are temporary WIP commits: hooks run once, on the group's squash commit.
+            no_verify = ['--no-verify'] if squash_child(task) else []
+            result = subprocess.run(['git', 'commit', *no_verify, '-m', commit_message(task)], cwd=worktree, capture_output=True, text=True)
             if result.returncode:
                 active.commit_failed = True
                 raise StateError(f'commit failed; pending task and staged work retained: {result.stderr.strip()}')
@@ -375,6 +387,79 @@ def complete(slug: str, *, group_id: str | None = None, assignment: str | None =
             raise
 
 
+def squash_records(state: object) -> dict[str, dict[str, object]]:
+    """Squash facts per group: checkpointed records plus an active squash in progress."""
+    import workflow as runtime
+    assert isinstance(state, runtime.Execution)
+    squashed = {str(r['group_id']): r for r in state.group_records if 'commit' in r}
+    active = state.active_group
+    if active and active.phase in {'squashing', 'checkpointing'} and active.wip_head is not None:
+        squashed[active.group_id] = {'group_id': active.group_id, 'start_head': active.start_head,
+                                     'wip_head': active.wip_head, 'tree': active.tree,
+                                     'commit': active.commit, 'end_head': active.end_head}
+    return squashed
+
+
+def squash_commit_valid(worktree: Path, group: Group, record: dict[str, object]) -> None:
+    """The group's squash commit replaces its WIP chain: same parent, same tree, the group message."""
+    commit, start, end = record.get('commit'), record.get('start_head'), record.get('end_head')
+    if commit == 'no-change':
+        if end != start or record.get('tree') != git_output(worktree, 'rev-parse', f'{start}^{{tree}}'):
+            raise StateError(f'group {group.id} no-change squash does not match its start HEAD')
+        return
+    if not isinstance(commit, str) or commit != end:
+        raise StateError(f'group {group.id} squash commit record is inconsistent')
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', commit, 'HEAD'], cwd=worktree, capture_output=True).returncode:
+        raise StateError(f'group {group.id} squash commit ancestry was rewritten')
+    facts = commit_facts(worktree, commit)
+    if facts.parent != start or facts.tree != record.get('tree') or facts.message != group_message(group):
+        raise StateError(f'group {group.id} squash commit no longer matches its WIP tree and message')
+
+
+def squash(worktree: Path, active: object, group: Group) -> str:
+    """Replace the group's WIP commits by one commit with hooks enabled; resumable at every step.
+
+    Returns the squash commit, or no-change when the WIP chain leaves the tree untouched.
+    A refused commit (hook or message) restores the WIP chain and raises.
+    """
+    start, wip, tree = active.start_head, active.wip_head, active.tree
+    message = group_message(group)
+    head = git_output(worktree, 'rev-parse', 'HEAD')
+    if head not in {start, wip}:
+        facts = commit_facts(worktree, head)
+        if facts.parent == start and facts.tree == tree and facts.message == message:
+            return head  # Interrupted after the commit landed.
+        raise StateError('HEAD changed during the squash; preserve journal for review')
+    if head == wip:
+        if not clean(worktree):
+            raise StateError('squash requires a clean worktree')
+        git_bytes(worktree, 'reset', '--soft', start)
+    changes = inspect(worktree)
+    if changes.unstaged or git_output(worktree, 'write-tree') != tree:
+        raise StateError('squash index drifted from the WIP tree; preserve journal for review')
+    if tree == git_output(worktree, 'rev-parse', f'{start}^{{tree}}'):
+        return 'no-change'
+    result = subprocess.run(['git', 'commit', '-m', message], cwd=worktree, capture_output=True, text=True)
+    if result.returncode:
+        # The index still holds the WIP tree, so moving HEAD back restores the WIP chain exactly.
+        git_bytes(worktree, 'reset', '--soft', wip)
+        detail = (result.stderr.strip() or result.stdout.strip())[-4000:]
+        raise StateError('squash commit refused; WIP commits restored. Fix the cause in a fix-up child '
+                         '(review any hook edits first: the next child begins from a clean worktree), '
+                         f'or correct the group Commit with revise, then retry group-complete: {detail}')
+    commit = git_output(worktree, 'rev-parse', 'HEAD')
+    facts = commit_facts(worktree, commit)
+    if facts.parent != start or facts.tree != tree or facts.message != message:
+        raise StateError('commit hook changed the squash commit; inspect journal')
+    if not clean(worktree):
+        raise StateError('commit hook changed worktree after the squash; review changes')
+    return commit
+
+
+def clean(worktree: Path) -> bool:
+    return not git_output(worktree, 'status', '--porcelain', '--untracked-files=all')
+
+
 def validate_prefix(worktree: Path, plan: Plan, state: object) -> None:
     import workflow as runtime
     assert isinstance(state, runtime.Execution)
@@ -383,22 +468,35 @@ def validate_prefix(worktree: Path, plan: Plan, state: object) -> None:
         raise StateError('task completion records missing or out of order')
     if any(not t.completed for t in plan.tasks[:len(completed)]):
         raise StateError('task completion does not form an ordered prefix')
+    squashed = squash_records(state)
     previous: str | None = None
+    head_known = True
     for task, record in zip(completed, state.records):
-        record_valid(worktree, task, record)
+        group_record = squashed.get(str(task.group_id))
+        record_valid(worktree, task, record, squashed=group_record is not None)
         if task.outcome != record.get('outcome') or task.evidence != record.get('evidence'):
             raise StateError('Markdown completion evidence differs from execution state')
         if previous and record.get('start_head') != previous:
             raise StateError('task commit chain is not contiguous')
         previous = str(record['end_head'])
-    if previous and previous != git_output(worktree, 'rev-parse', 'HEAD'):
+        group = plan.group(task.group_id)
+        if group_record is not None and group is not None and group.task_ids[-1] == task.id:
+            if previous != group_record.get('wip_head'):
+                raise StateError(f'group {group.id} squash does not cover its WIP chain')
+            if group_record.get('end_head') is None:
+                head_known = False  # Squash in progress; its recovery checks HEAD itself.
+                continue
+            squash_commit_valid(worktree, group, group_record)
+            previous = str(group_record['end_head'])
+    if head_known and previous and previous != git_output(worktree, 'rev-parse', 'HEAD'):
         raise StateError('unrecorded commits follow the task chain')
 
 
 def validate_groups(plan: Plan, state: object, *, recovering: str | None = None) -> None:
     import workflow as runtime
     assert isinstance(state, runtime.Execution)
-    if bool(plan.groups) != bool(state.group_protocol):
+    expected = (2 if plan.squash else 1) if plan.groups else 0
+    if state.group_protocol != expected:
         raise StateError('group grammar and execution protocol differ')
     completed = [g for g in plan.groups if g.completed and g.id != recovering]
     if [r.get('group_id') for r in state.group_records] != [g.id for g in completed]:
@@ -410,7 +508,8 @@ def validate_groups(plan: Plan, state: object, *, recovering: str | None = None)
                 or record.get('accepted') is not True or record.get('evidence') != group.evidence
                 or not successful_evidence(group.verify, group.evidence)
                 or record.get('start_head') != children[0].get('start_head')
-                or record.get('end_head') != children[-1].get('end_head')):
+                or record.get('wip_head' if plan.squash else 'end_head') != children[-1].get('end_head')
+                or (plan.squash and record.get('commit') != group.outcome)):
             raise StateError(f'group {group.id} checkpoint differs from child/evidence boundaries')
         token = record.get('assignment')
         if not isinstance(token, str) or not token or token in assignments:
@@ -459,6 +558,8 @@ def report(slug: str, *, markdown: bool = False) -> str:
         facts = {'run_intent': intent['phase'] if intent else None, 'plan': str(path), 'phase': state.phase, 'identity': asdict(state.identity), 'head': git_output(worktree, 'rev-parse', 'HEAD'), 'dirty': not runtime.clean(worktree), 'pending': [t.id for t in plan.tasks if not t.completed], 'active': asdict(state.active) if state.active else None, 'records': state.records, 'pending_groups': [g.id for g in plan.groups if not g.completed], 'active_group': asdict(state.active_group) if state.active_group else None, 'group_records': state.group_records, 'plan_drift': plan.digest != state.plan_digest}
         if markdown:
             group_summary = f'Pending groups: {len(facts["pending_groups"])}. Checkpoints: {len(state.group_records)}.\n' if plan.groups else ''
-            commits = ', '.join(str(r['outcome'])[:7] for r in state.records if r.get('outcome') != 'no-change') or 'none'
+            commit_records = state.group_records if plan.squash else state.records
+            key = 'commit' if plan.squash else 'outcome'
+            commits = ', '.join(str(r[key])[:7] for r in commit_records if r.get(key) != 'no-change') or 'none'
             return f'Worktree: {worktree} (branch {state.identity.branch}).\nCommits: {commits}. Pending tasks: {len(facts["pending"])}. Dirty: {facts["dirty"]}.\n' + group_summary + (f'Run intent: {facts["run_intent"]}.\n' if intent else '')
         return json.dumps(facts, sort_keys=True)

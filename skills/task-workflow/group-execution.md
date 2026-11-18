@@ -37,11 +37,16 @@ Do not install agents, hooks, or live skills to obtain a missing capability.
    If group acceptance or Verify needs more work, revise to append a fix-up
    child to the group, then resume a worker with the same token. A released
    group that gains a child returns to `assigned`; one being checkpointed cannot.
+   For a squash group, confirm its Commit still summarizes the whole group
+   naturally (fix-ups may have widened it); reword it through `revise` if not.
 7. After confirming the worker ended and semantic acceptance holds, call
    `group-release <slug> --group <id> --assignment <token>`, then
    `group-complete <slug> --group <id> --assignment <token> --accepted`.
    The runner verifies children and integration commands, journals evidence, and
-   checkpoints Markdown atomically. Worker prose/process exit alone is insufficient.
+   checkpoints Markdown atomically. A squash group's WIP commits become its one
+   commit here, with commit hooks enabled; a refused squash restores the WIP
+   chain and the `released` assignment, so add a fix-up child (or reword the
+   Commit) and retry. Worker prose/process exit alone is insufficient.
 8. Call group-next again to confirm the checkpoint and select the next group.
    Spawn a distinct fresh worker. After every group, perform final validate/audit/
    report from `execute-workflow.md`; only then discharge any combined preview.
@@ -71,8 +76,12 @@ Done when, and use the exact same scoped complete operation:
 python3 <skill-dir>/scripts/workflow.py complete <slug> --group <id> --assignment <token>
 ```
 
-The runner verifies and commits each changed child once, or records verified
-no-change. Stop after this group's children; do not begin the next group's task
+The runner commits each changed child once, or records no-change. In a legacy
+per-child group it verifies each child first. In a squash group it runs no
+child verification or hooks: the child is a WIP step, and the group's Verify
+and hooks run once when the coordinator squashes it. Run focused checks while
+working when they help, but do not run the full suite per child. Stop after
+this group's children; do not begin the next group's task
 or release/checkpoint the group yourself. Return group/task IDs and outcomes,
 your group acceptance judgment, `checkpoint: pending coordinator`, and any
 handoff decision needing approval. Never return full logs/diffs or transcripts.
@@ -145,6 +154,6 @@ Claude Code session with writable non-fork Agent support. Observe two distinct
 new general-purpose worker IDs, no resume/fork-history request between groups,
 one task worktree identity, compact parent returns, and journaled checkpoints.
 Interrupt a child once, confirm that worker stopped, then resume from the recorded
-path/token; verify audit and contiguous child commits. Do not install live skills
+path/token; verify audit and one squash commit per group. Do not install live skills
 or finish a user worktree for this smoke. Report whether it was actually run;
 deterministic helper tests do not test LLM behavior or subscription savings.

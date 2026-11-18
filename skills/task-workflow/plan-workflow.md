@@ -18,19 +18,29 @@ record launch identity yourself; startup consumes faur's returned identity.
 Group changes that share investigation, files, dependencies, or decisions into
 coherent execution units. Avoid arbitrary tiny groups and one oversized group.
 Each group must stand on its persisted context without the planning conversation:
-record its purpose, relevant interfaces/findings, a stable Group ID, meaningful
-Done when acceptance, and at least one integration Verify argv. Group metadata
-uses two spaces and precedes the children. Choose integration checks that prove
-the children work together; group checkpoints do not create commits.
+record its purpose, relevant interfaces/findings, a stable Group ID, a Commit
+subject, meaningful Done when acceptance, and at least one integration Verify
+argv. Group metadata uses two spaces and precedes the children.
 
-Inside each group, indent independently verified commit tasks two spaces and
-their metadata four spaces. Every child needs a stable Task ID, imperative Commit
-subject, explicit JSON Paths patterns, one or more nonempty JSON Verify argv,
-and a subordinate Done when condition. In a faur organization repository, the
-Commit is `<type>(<scope>): <summary>`, every child has a one-line `Body:`
-explaining why, and a `feat` or `fix` child includes its test in the same
-commit (see `plan-format.md`). Context boundaries and commit boundaries
-are independent. Keep the objective, settled decisions, cross-group constraints,
+Every new group is a squash group: it lands as exactly one commit, and its
+Verify (linters, type checks, tests) runs once, at that commit. Choose checks
+that prove the children work together. The group Commit is one natural,
+imperative summary of the whole group, never the child descriptions joined
+together; it carries no Body unless the user explicitly asked for commit
+bodies. In a faur organization repository it is `<type>(<scope>): <summary>`
+with a one-line `Body:` explaining why (it may list the child changes and
+finding IDs); use the dominant scope when the group spans several components,
+and a `feat` or `fix` group includes its tests (see `plan-format.md`).
+
+Size groups by shared context and verification cost, never by the commit count
+you want: coarser history is accepted. Children are work steps, not commits.
+Do not split work into one-child groups to keep commits small; split only
+unrelated work or work that needs separate investigation.
+
+Inside each group, indent child steps two spaces and their metadata four
+spaces. Every child needs a stable Task ID, explicit JSON Paths patterns, and a
+subordinate Done when condition, and never Commit, Body, or Verify: children
+commit as unverified WIP steps that the group squashes. Keep the objective, settled decisions, cross-group constraints,
 and durable handoffs in `## Context and decisions`. Workers read relevant files
 themselves; do not rely on chat history or include investigation/test transcripts.
 Use the exact grouped example in `plan-format.md`. Never include TODO/plan

@@ -33,8 +33,10 @@ repository's own `AGENTS.md` or `CLAUDE.md` still wins on explicit conflict.
 - Always a body after one blank line explaining why the change was needed,
   wrapped at 72 columns. Never attribution or certification trailers.
 - One logical change per commit. A `feat` or `fix` commit includes its test.
-- In `plan:` tasks, write the conventional subject in `Commit:` and the why in
-  a one-line `Body:`; the runner wraps it and refuses non-conforming tasks.
+- In `plan:` groups (squash groups: one commit each), write the conventional
+  subject in the group's `Commit:` and the why in a one-line `Body:`; the
+  runner wraps it and refuses non-conforming groups. A group's commit is its
+  logical change; a `feat` or `fix` group includes its tests.
 
 ## Development
 

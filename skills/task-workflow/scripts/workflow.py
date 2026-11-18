@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from plan_file import (GitContext, Plan, PlanFileError, Task, git_context, git_output,
-                       Group, mark_group_complete, message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
+                       Group, group_message_error, mark_group_complete, message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
 from policy import org_repo
 from state_io import StateError, atomic_write, plan_lock
 
@@ -53,6 +53,10 @@ class ActiveGroup:
     evidence: list[dict[str, object]] = field(default_factory=list)
     checkpoint: str | None = None
     error: str | None = None
+    # Squash groups (protocol 2): the verified WIP head and tree, then the squash commit.
+    wip_head: str | None = None
+    tree: str | None = None
+    commit: str | None = None
 
 
 @dataclass
@@ -113,12 +117,12 @@ def load(plan: Path) -> Execution:
         active = ActiveTask(**object_value(data.pop('active'), 'active task')) if data.get('active') is not None else data.pop('active', None)
         active_group = ActiveGroup(**object_value(data.pop('active_group'), 'active group')) if data.get('active_group') is not None else data.pop('active_group', None)
         state = Execution(**data, identity=identity, active=active, active_group=active_group)
-        if type(state.group_protocol) is not int or state.group_protocol not in {0, 1}:
+        if type(state.group_protocol) is not int or state.group_protocol not in {0, 1, 2}:
             raise StateError('unsupported execution group protocol')
         if not isinstance(state.group_records, list) or any(not isinstance(x, dict) for x in state.group_records):
             raise StateError('invalid group records')
         if active_group:
-            if active_group.phase not in {'assigned', 'released', 'checkpointing'}:
+            if active_group.phase not in {'assigned', 'released', 'squashing', 'checkpointing'}:
                 raise StateError('unknown group checkpoint phase')
             for label, value in [('group ID', active_group.group_id), ('assignment', active_group.assignment), ('group start HEAD', active_group.start_head)]:
                 string_value(value, label)
@@ -250,7 +254,7 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
             if state.origin != str(Path.cwd().resolve()):
                 raise StateError('resume startup from its recorded origin directory')
         else:
-            state = Execution(1, str(path), common, plan.digest, 'prepared', runner, str(Path.cwd().resolve()), requested_slug=plan.worktree, group_protocol=1 if plan.groups else 0)
+            state = Execution(1, str(path), common, plan.digest, 'prepared', runner, str(Path.cwd().resolve()), requested_slug=plan.worktree, group_protocol=group_protocol(plan))
             if any(g.completed for g in plan.groups):
                 raise StateError('checked groups require their original execution checkpoint journal; cannot adopt bare group Evidence')
             if context.is_faur:
@@ -342,6 +346,11 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
         return state
 
 
+def group_protocol(plan: Plan) -> int:
+    """0 flat, 1 grouped with verified child commits, 2 grouped with one squash commit per group."""
+    return (2 if plan.squash else 1) if plan.groups else 0
+
+
 def begin(slug: str, *, group_id: str | None = None, assignment: str | None = None) -> Execution:
     path, context = resolve_plan(slug)
     with plan_lock(path):
@@ -378,7 +387,7 @@ def check_scope(plan: Plan, state: Execution, group_id: str | None,
             raise StateError('flat execution does not accept group assignments')
         return
     active = state.active_group
-    if state.group_protocol != 1 or active is None:
+    if state.group_protocol not in {1, 2} or active is None:
         raise StateError('grouped execution requires group-begin and a durable assignment')
     if active.group_id != group_id or active.assignment != assignment:
         raise StateError('wrong or stale group assignment; use the recorded group and assignment')
@@ -392,13 +401,14 @@ def check_scope(plan: Plan, state: Execution, group_id: str | None,
 def group_ready(path: Path, context: GitContext, plan: Plan, state: Execution,
                 *, recovery: bool = False) -> Path:
     worktree = check_identity(state, context)
-    if not plan.groups or state.group_protocol != 1:
+    if not plan.groups or state.group_protocol not in {1, 2}:
         raise StateError('operation requires a grouped execution journal')
     if state.phase != 'ready' or (state.pending_digest and not recovery) or (plan.digest != state.plan_digest and not (recovery and plan.digest == state.pending_digest)):
         raise StateError('unresolved transaction or plan drift; preserve group journal')
     if state.active and not recovery:
         raise StateError('child transaction remains active; finish that exact child first')
-    if not clean(worktree) or in_progress(worktree):
+    squashing = recovery and state.active_group is not None and state.active_group.phase == 'squashing'
+    if in_progress(worktree) or (not clean(worktree) and not squashing):
         raise StateError('group operation requires a clean worktree without Git operations')
     return worktree
 
@@ -430,6 +440,12 @@ def group_begin(slug: str, group_id: str) -> Execution:
         group = next((g for g in plan.groups if not g.completed), None)
         if group is None or group.id != group_id:
             raise StateError('group-begin requires the next pending group ID')
+        try:
+            error = group_message_error(group, org=org_repo(worktree))
+        except ValueError as exc:
+            raise StateError(str(exc)) from exc
+        if error:
+            raise StateError(f'{error}; revise the plan before beginning')
         if state.active_group:
             if state.active_group.group_id != group_id or state.active_group.phase != 'assigned':
                 raise StateError('existing assignment must be recovered or checkpointed; never replace it')
@@ -482,13 +498,15 @@ def group_complete(slug: str, group_id: str, assignment: str, *, accepted: bool)
         assert active
         if not accepted:
             raise StateError('judge group Done when and pass --accepted before checkpointing')
-        if active.phase not in {'released', 'checkpointing'}:
+        if active.phase not in {'released', 'squashing', 'checkpointing'}:
             raise StateError('wait for worker return then group-release before checkpointing')
-        from completion import validate_prefix, validate_groups, verification
+        from completion import squash, validate_prefix, validate_groups, verification
         try:
             validate_prefix(worktree, plan, state)
             # During recovery the Markdown may already contain this checkpoint.
             validate_groups(plan, state, recovering=group_id if active.phase == 'checkpointing' else None)
+            if group.commit is not None and group_message_error(group, org=org_repo(worktree)):
+                raise StateError(f'{group_message_error(group, org=org_repo(worktree))}; revise the group Commit')
             head = git_output(worktree, 'rev-parse', 'HEAD')
             group_tasks = [r for r in state.records if r.get('task_id') in group.task_ids]
             if len(group_tasks) != len(group.task_ids) or group_tasks[0].get('start_head') != active.start_head:
@@ -508,8 +526,33 @@ def group_complete(slug: str, group_id: str, assignment: str, *, accepted: bool)
                         raise StateError('group verification mutated worktree; review changes before retry')
                     if entry['exit_code'] != 0:
                         raise StateError(f'group verification failed for {argv}: {entry.get("stderr", "")}')
+                if group.commit is None:
+                    active.end_head = head
+                    active.checkpoint = mark_group_complete(plan, group_id, active.evidence)
+                    state.pending_digest = hashlib.sha256(active.checkpoint.encode()).hexdigest()
+                    active.phase = 'checkpointing'
+                else:
+                    # Journal the verified WIP head and tree before rewriting any commit.
+                    active.wip_head = head
+                    active.tree = git_output(worktree, 'rev-parse', 'HEAD^{tree}')
+                    active.commit = None
+                    active.phase = 'squashing'
+                save(path, state)
+            if active.phase == 'squashing':
+                if not successful_evidence(group.verify, active.evidence):
+                    raise StateError('squash requires the journaled successful group evidence')
+                try:
+                    commit = squash(worktree, active, group)
+                except StateError as exc:
+                    if git_output(worktree, 'rev-parse', 'HEAD') == active.wip_head:
+                        # The WIP chain is restored; a fix-up child or a revised Commit comes next.
+                        active.phase = 'released'
+                        active.wip_head = active.tree = None
+                    raise exc
+                head = git_output(worktree, 'rev-parse', 'HEAD')
+                active.commit = commit
                 active.end_head = head
-                active.checkpoint = mark_group_complete(plan, group_id, active.evidence)
+                active.checkpoint = mark_group_complete(plan, group_id, active.evidence, outcome=commit)
                 state.pending_digest = hashlib.sha256(active.checkpoint.encode()).hexdigest()
                 active.phase = 'checkpointing'
                 save(path, state)
@@ -524,13 +567,16 @@ def group_complete(slug: str, group_id: str, assignment: str, *, accepted: bool)
             if plan.digest == state.pending_digest:
                 updated = plan
             else:
-                expected = mark_group_complete(plan, group_id, active.evidence)
+                expected = mark_group_complete(plan, group_id, active.evidence, outcome=active.commit)
                 if expected != active.checkpoint:
                     raise StateError('group checkpoint content drift')
                 updated = replace_plan(path, context, plan, active.checkpoint)
-            state.group_records.append({'group_id': group_id, 'assignment': assignment,
-                                        'start_head': active.start_head, 'end_head': head,
-                                        'task_ids': group.task_ids, 'accepted': True, 'evidence': active.evidence})
+            record = {'group_id': group_id, 'assignment': assignment,
+                      'start_head': active.start_head, 'end_head': head,
+                      'task_ids': group.task_ids, 'accepted': True, 'evidence': active.evidence}
+            if group.commit is not None:
+                record.update({'wip_head': active.wip_head, 'tree': active.tree, 'commit': active.commit})
+            state.group_records.append(record)
             state.plan_digest = updated.digest
             state.pending_digest = None
             state.active_group = None
@@ -559,6 +605,21 @@ def added_tasks(previous: Plan, proposed: Plan, state: Execution) -> set[str]:
     return {t.id for t in added}
 
 
+def message_only(previous: Plan, proposed: Plan, group_id: str) -> bool:
+    """True when a squash plan changes only the released group's Commit/Body."""
+    old_group, new_group = previous.group(group_id), proposed.group(group_id)
+    if not previous.squash or old_group is None or new_group is None or (
+            (old_group.commit, old_group.body) == (new_group.commit, new_group.body)):
+        return False
+
+    def shape(plan: Plan) -> tuple[object, object]:
+        groups = [{k: v for k, v in asdict(g).items() if k not in {'line', 'end'} and not (g.id == group_id and k in {'commit', 'body'})}
+                  for g in plan.groups]
+        tasks = [{k: v for k, v in asdict(t).items() if k not in {'line', 'end'}} for t in plan.tasks]
+        return groups, tasks
+    return shape(previous) == shape(proposed)
+
+
 def revise(slug: str, content_path: Path | None) -> Execution:
     """Record an approved pending-task decision without losing runtime evidence."""
     path, context = resolve_plan(slug)
@@ -585,13 +646,16 @@ def revise(slug: str, content_path: Path | None) -> Execution:
             proposed = parse_plan(content, is_faur=context.is_faur, runtime=True)
             if (proposed.worktree, proposed.launch_worktree, proposed.launch_branch) != (previous.worktree, previous.launch_worktree, previous.launch_branch):
                 raise StateError('revision must preserve worktree identity')
+            if proposed.squash != previous.squash:
+                raise StateError('revision cannot switch between squash groups and per-child commits')
             added = added_tasks(previous, proposed, state)
             if [(g.id, [i for i in g.task_ids if i not in added]) for g in proposed.groups] != [(g.id, g.task_ids) for g in previous.groups]:
                 raise StateError('revision must preserve group IDs, order, and membership; it may only add children')
             active_group = state.active_group
             reopened = active_group is not None and active_group.phase == 'released' and any(
                 t.id in added and t.group_id == active_group.group_id for t in proposed.tasks)
-            if active_group and active_group.phase != 'assigned' and not reopened:
+            if active_group and active_group.phase != 'assigned' and not reopened and not (
+                    active_group.phase == 'released' and message_only(previous, proposed, active_group.group_id)):
                 raise StateError('finish released/checkpointing group before revising, or add a fix-up child to it')
             for old_group, new_group in zip(previous.groups, proposed.groups):
                 old_fields = {k: v for k, v in asdict(old_group).items() if k not in {'line', 'end'}}

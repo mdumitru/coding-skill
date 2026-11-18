@@ -22,7 +22,7 @@ worktrees, managed by the `faur` CLI). Only `execute:` creates a task
 worktree: its `task-workflow` runner calls faur and journals plan progress,
 verification, and commits; do not create another worktree or mark checkboxes
 by hand. One `execute:`, one task worktree. New plans use coherent execution
-groups with commit-sized children. For grouped `execute:`, explicitly delegate
+groups that each squash into one commit, verified once per group. For grouped `execute:`, explicitly delegate
 one fresh sequential worker per group when supported; workers resume that same
 identity. Persist decisions in the plan and verify group checkpoints before
 advancing. Without fresh-worker support, checkpoint one group and return

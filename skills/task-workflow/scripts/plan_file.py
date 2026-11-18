@@ -74,6 +74,9 @@ class Group:
     verify: list[list[str]]
     evidence: list[dict[str, object]]
     task_ids: list[str]
+    commit: str | None = None
+    body: str | None = None
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,14 @@ class Plan:
     @property
     def digest(self) -> str:
         return hashlib.sha256(self.content.encode()).hexdigest()
+
+    @property
+    def squash(self) -> bool:
+        """Groups with their own Commit squash their children's WIP commits into one."""
+        return bool(self.groups) and self.groups[0].commit is not None
+
+    def group(self, group_id: str | None) -> Group | None:
+        return next((g for g in self.groups if g.id == group_id), None)
 
 
 @dataclass(frozen=True)
@@ -277,34 +288,45 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
         completed = match[1].lower() == 'x'
         verify = [json_strings(v, 'Verify') for v in fields.get('Verify', [])]
         evidence = parse_evidence(fields.get('Evidence', []))
-        if is_group:
-            if any(key not in {'Group', 'Verify', 'Evidence'} for key in fields):
-                raise PlanFileError(f'group {item_id} contains child-only metadata')
-            if not verify:
-                raise PlanFileError(f'group {item_id} requires at least one Verify')
-            group_end = next((i for i in starts[n + 1:] if not lines[i].startswith(' ')), len(lines))
-            groups.append(Group(item_id, match[2], completed, start, group_end, done[0], verify, evidence, []))
-            continue
-        if 'Group' in fields:
-            raise PlanFileError('misplaced Group metadata')
         commit = fields.get('Commit', [None])[0]
         if commit is not None and (error := subject_error(commit)):
             raise PlanFileError(error)
         body = fields.get('Body', [None])[0]
         if body is not None and (commit is None or not body.strip() or body != body.strip()):
             raise PlanFileError(f'Body on task line {start + 1} must be nonempty, unpadded, and accompany Commit')
+        outcome = fields.get('Outcome', [None])[0]
+        if outcome is not None and outcome != 'no-change' and not HASH_RE.fullmatch(outcome):
+            raise PlanFileError('Outcome requires a full commit hash or no-change')
+        if is_group:
+            if any(key not in {'Group', 'Verify', 'Evidence', 'Commit', 'Body', 'Outcome'} for key in fields):
+                raise PlanFileError(f'group {item_id} contains child-only metadata')
+            if not verify:
+                raise PlanFileError(f'group {item_id} requires at least one Verify')
+            if outcome is not None and commit is None:
+                raise PlanFileError(f'group {item_id} Outcome requires a group Commit')
+            if groups and (commit is None) != (groups[0].commit is None):
+                raise PlanFileError('either every group or no group may carry a squash Commit')
+            group_end = next((i for i in starts[n + 1:] if not lines[i].startswith(' ')), len(lines))
+            groups.append(Group(item_id, match[2], completed, start, group_end, done[0], verify, evidence, [],
+                                commit, body, outcome))
+            continue
+        if 'Group' in fields:
+            raise PlanFileError('misplaced Group metadata')
+        squash_child = current is not None and current.commit is not None
+        if squash_child and any(key in fields for key in ('Commit', 'Body', 'Verify')):
+            raise PlanFileError(f'child {item_id} of squash group {current.id} must not carry Commit, Body, or Verify; its group commits and verifies')
         raw_paths = fields.get('Paths', [''])[0]
         legacy_paths = raw_paths and not raw_paths.startswith('[') and 'Commit' not in fields and 'Verify' not in fields
         paths = json_strings(raw_paths, 'Paths') if raw_paths and not legacy_paths else []
         if any(p.startswith('/') or '..' in Path(p).parts or '\\' in p for p in paths):
             raise PlanFileError('Paths must be relative patterns without parent traversal')
-        outcome = fields.get('Outcome', [None])[0]
-        if outcome is not None and outcome != 'no-change' and not HASH_RE.fullmatch(outcome):
-            raise PlanFileError('Outcome requires a full commit hash or no-change')
         task = Task(item_id, match[2], completed, start, end, 'Task' in fields,
                     done[0], commit, paths, verify, evidence, outcome, current.id if current else None, indent, body)
         if runtime:
-            missing = [key for key, present in [('Task', task.explicit_id), ('Commit', commit), ('Paths', paths), ('Verify', verify)] if not present]
+            required = [('Task', task.explicit_id), ('Commit', commit), ('Paths', paths), ('Verify', verify)]
+            if squash_child:
+                required = [required[0], required[2]]
+            missing = [key for key, present in required if not present]
             if missing:
                 raise PlanFileError(f'task {item_id} missing executable fields: {", ".join(missing)}')
         if current:
@@ -327,12 +349,14 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
                 raise PlanFileError(f'completed group {group.id} requires matching successful Evidence')
             if not group.completed and group.evidence:
                 raise PlanFileError(f'pending group {group.id} cannot carry completion Evidence')
+            if group.commit is not None and group.completed != (group.outcome is not None):
+                raise PlanFileError(f'squash group {group.id} requires an Outcome exactly when completed')
         pending_task_seen = False
         pending_group = next((g.id for g in groups if not g.completed), None)
         for task in tasks:
             if not task.completed:
                 pending_task_seen = True
-            elif pending_task_seen or not task.outcome or not successful_evidence(task.verify, task.evidence):
+            elif pending_task_seen or not task.outcome or not child_evidence_ok(task):
                 raise PlanFileError(f'inconsistent completion state or missing Outcome/Evidence for child {task.id}')
             if not task.completed and (task.outcome or task.evidence):
                 raise PlanFileError(f'pending child {task.id} cannot carry completion records')
@@ -349,17 +373,51 @@ def successful_evidence(verify: list[list[str]], evidence: list[dict[str, object
         for argv, item in zip(verify, evidence))
 
 
+def squash_child(task: Task) -> bool:
+    """A grouped child without its own Commit is a WIP step of a squash group."""
+    return task.group_id is not None and task.commit is None
+
+
+def child_evidence_ok(task: Task) -> bool:
+    """Squash children run no verification of their own; every other task needs its Evidence."""
+    if squash_child(task) and not task.verify:
+        return not task.evidence
+    return successful_evidence(task.verify, task.evidence)
+
+
+def format_message(subject: str, body: str | None) -> str:
+    """Subject, then the optional body wrapped at 72 columns."""
+    if body is None:
+        return subject
+    wrapped = textwrap.fill(body, 72, break_long_words=False, break_on_hyphens=False)
+    return f'{subject}\n\n{wrapped}'
+
+
 def commit_message(task: Task) -> str:
-    """The exact message the runner commits: subject, then the body wrapped at 72 columns."""
-    if task.body is None:
-        return str(task.commit)
-    body = textwrap.fill(task.body, 72, break_long_words=False, break_on_hyphens=False)
-    return f'{task.commit}\n\n{body}'
+    """The exact message the runner commits; squash children get a temporary WIP subject."""
+    if squash_child(task):
+        return f'wip({task.id}): squashed at group completion'
+    return format_message(str(task.commit), task.body)
+
+
+def group_message(group: Group) -> str:
+    if group.commit is None:
+        raise PlanFileError(f'group {group.id} has no squash Commit')
+    return format_message(group.commit, group.body)
 
 
 def message_error(task: Task, *, org: bool) -> str | None:
+    if squash_child(task):
+        return None
     error = subject_error(commit_message(task), allow_body=task.body is not None, org=org)
     return f'task {task.id}: {error}' if error else None
+
+
+def group_message_error(group: Group, *, org: bool) -> str | None:
+    if group.commit is None:
+        return None
+    error = subject_error(group_message(group), allow_body=group.body is not None, org=org)
+    return f'group {group.id}: {error}' if error else None
 
 
 def read_plan(path: Path, context: GitContext, *, runtime: bool = False) -> Plan:
@@ -400,11 +458,14 @@ def set_identity(plan: Plan, worktree: str, launch_path: str, launch_branch: str
 
 
 def mark_complete(plan: Plan, task_id: str, *, outcome: str, evidence: list[dict[str, object]]) -> str:
-    if not evidence or any(type(e.get('exit_code')) is not int or e.get('exit_code') != 0 or not e.get('argv') for e in evidence):
+    task = next((t for t in plan.tasks if t.id == task_id), None)
+    unverified = task is not None and squash_child(task) and not task.verify
+    if unverified and evidence:
+        raise PlanFileError('squash children carry no verification evidence')
+    if not unverified and not evidence or any(type(e.get('exit_code')) is not int or e.get('exit_code') != 0 or not e.get('argv') for e in evidence):
         raise PlanFileError('completion requires successful verification evidence')
     if outcome != 'no-change' and not HASH_RE.fullmatch(outcome):
         raise PlanFileError('completion requires a full commit hash or verified no-change outcome')
-    task = next((t for t in plan.tasks if t.id == task_id), None)
     if task is None or task.completed or next((t.id for t in plan.tasks if not t.completed), None) != task_id:
         raise PlanFileError('completion requires the next pending task')
     lines = plan.content.splitlines(keepends=True)
@@ -415,7 +476,7 @@ def mark_complete(plan: Plan, task_id: str, *, outcome: str, evidence: list[dict
     return ''.join(lines)
 
 
-def mark_group_complete(plan: Plan, group_id: str, evidence: list[dict[str, object]]) -> str:
+def mark_group_complete(plan: Plan, group_id: str, evidence: list[dict[str, object]], *, outcome: str | None = None) -> str:
     group = next((g for g in plan.groups if not g.completed), None)
     if group is None or group.id != group_id:
         raise PlanFileError('group completion requires the next pending group')
@@ -423,10 +484,27 @@ def mark_group_complete(plan: Plan, group_id: str, evidence: list[dict[str, obje
         raise PlanFileError('group completion requires every child complete')
     if not successful_evidence(group.verify, evidence):
         raise PlanFileError('group completion requires matching successful Evidence')
+    if (group.commit is None) != (outcome is None):
+        raise PlanFileError('a squash group completion requires its Outcome; other groups take none')
+    if outcome is not None and outcome != 'no-change' and not HASH_RE.fullmatch(outcome):
+        raise PlanFileError('group Outcome requires a full commit hash or no-change')
     lines = plan.content.splitlines(keepends=True)
     lines[group.line] = lines[group.line].replace('- [ ]', '- [x]', 1)
-    lines[group.line + 1:group.line + 1] = [f'  - Evidence: {json.dumps(e, sort_keys=True)}\n' for e in evidence]
+    added = [f'  - Outcome: {outcome}\n'] if outcome is not None else []
+    added += [f'  - Evidence: {json.dumps(e, sort_keys=True)}\n' for e in evidence]
+    lines[group.line + 1:group.line + 1] = added
     return ''.join(lines)
+
+
+def squash_size_warning(plan: Plan) -> str | None:
+    """Squash groups are sized by shared context, not by commit count; flag one-child-group plans."""
+    if not plan.squash or len(plan.groups) < 2:
+        return None
+    single = sum(len(g.task_ids) == 1 for g in plan.groups)
+    if single * 2 <= len(plan.groups):
+        return None
+    return (f'{single} of {len(plan.groups)} squash groups have one child; size groups by shared context '
+            'and verification cost, not by commit count, and merge related ones')
 
 
 def validate_plan(slug: str, *, cwd: Path | None = None, runtime: bool = False) -> ValidationResult:
@@ -438,8 +516,11 @@ def validate_plan(slug: str, *, cwd: Path | None = None, runtime: bool = False) 
         except (OSError, ValueError) as exc:
             raise PlanFileError(str(exc)) from exc
         errors = [e for t in plan.tasks if not t.completed and (e := message_error(t, org=org))]
+        errors += [e for g in plan.groups if not g.completed and (e := group_message_error(g, org=org))]
         if errors:
             raise PlanFileError('; '.join(errors))
+    if (warning := squash_size_warning(plan)):
+        LOGGER.warning('%s', warning)
     completed = sum(t.completed for t in plan.tasks)
     groups_done = sum(g.completed for g in plan.groups)
     return ValidationResult(str(path), context.is_faur, plan.worktree, TaskCounts(len(plan.tasks), len(plan.tasks) - completed, completed), TaskCounts(len(plan.groups), len(plan.groups) - groups_done, groups_done))

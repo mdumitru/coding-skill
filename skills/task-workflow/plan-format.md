@@ -25,8 +25,8 @@ use the same two-space indentation:
 `task-1`, etc. to legacy tasks; `init --migrate` adds IDs in place without losing
 prose or checked state. Creation refuses overwrites. Structural `validate`
 accepts legacy plans, assigning deterministic IDs in memory. `validate --runtime`
-requires explicit Task, Commit, Paths, and at least one Verify per task and names
-missing fields. Only Verify and Evidence may repeat. Paths are repository-relative
+requires explicit Task, Commit, Paths, and at least one Verify per task (a
+squash-group child: Task and Paths only) and names missing fields. Only Verify and Evidence may repeat. Paths are repository-relative
 patterns; verification is a nonempty JSON argv array, never a shell string.
 `Commit:` is a single lowercase-leading subject of at most 80 characters.
 Optional one-line `Body:` follows `Commit:`; the runner commits it after a
@@ -121,7 +121,7 @@ an interrupted approved revision; it never adopts unrelated drift.
 # Execution groups (opt-in grammar)
 
 A grouped plan uses only top-level group checkboxes with an explicit `Group:`
-ID. Each contains one or more child commit tasks indented two spaces; child
+ID. Each contains one or more child tasks indented two spaces; child
 metadata is indented four spaces. Group metadata precedes its children. Do not
 mix groups and flat tasks or nest deeper. Group and child IDs share a unique
 lowercase kebab-case namespace. Headings terminate metadata ownership; fenced
@@ -136,30 +136,74 @@ Reject invalid input before processing it.
 
 - [ ] Integrate validation.
   - Group: validation
+  - Commit: reject invalid input before processing it
   - Verify: ["python3", "-m", "unittest", "tests.test_input"]
   - Done when: request handling rejects invalid input.
   - [ ] Add validation rules.
     - Task: validation-rules
-    - Commit: add validation rules
     - Paths: ["src/validation.py", "tests/test_input.py"]
-    - Verify: ["python3", "-m", "unittest", "tests.test_input"]
     - Done when: valid and invalid input pass the acceptance checks.
+  - [ ] Call the rules from the request handler.
+    - Task: validation-wiring
+    - Paths: ["src/handler.py", "tests/test_input.py"]
+    - Done when: the handler refuses what the rules reject.
 ```
 
 A group requires one Group ID, one Done when condition, and at least one Verify
-argv array. It has no Commit, Paths, Task, or Outcome. Child tasks use the same
-executable fields as flat tasks. `init --migrate` adds only missing child IDs,
+argv array. It has no Paths or Task. New plans give every group a `Commit:`
+subject (plus `Body:` under the same rules as tasks): a **squash group**. Its
+children carry only Task, Paths, and Done when, never Commit, Body, or Verify.
+Either every group of a plan has a Commit or none does; a plan without group
+Commits is a legacy per-child plan whose children use the same executable
+fields as flat tasks.
+
+## Squash groups
+
+Each squash group lands as exactly one commit. A child completion stages its
+paths and makes a temporary WIP commit, `wip(<task-id>): squashed at group
+completion`, with `--no-verify`: no verification and no commit hooks run per
+child. `group-complete` runs the group Verify on the final WIP tree, journals
+that head and tree, soft-resets to the group's start, and commits the same tree
+with the group message, hooks enabled. Linters, type checks, and tests therefore
+run once per group. The squash commit's parent, tree, and message are checked;
+its hash becomes the group's `Outcome:` (or `no-change` when the WIP chain left
+the tree untouched, in which case no commit is made).
+
+The group subject must read as one natural summary of the whole group, never
+a concatenation of child descriptions. Outside faur organization repositories
+it is subject-only; in them it follows `<type>(<scope>): <summary>` with a
+why-Body that may list the child changes and finding IDs. A group spanning
+several components uses its dominant scope and names the others in the Body.
+`group-begin` and `validate --runtime` refuse a pending group message that does
+not conform. To reword it after release, `revise` may change only that released
+group's Commit/Body; any other change needs a fix-up child.
+
+Size squash groups by shared context and verification cost, never by the
+commit count you want. Children are work steps, not commits: do not create
+one-child groups to keep commits small; split only unrelated work or work that
+needs separate investigation. `validate` warns when most groups have one child.
+Intermediate states inside a group are never verified; only group commits are.
+
+A refused squash commit (hook failure or message rejection) moves HEAD back to
+the WIP head, restoring the WIP chain exactly, and returns the assignment to
+`released` with the error. Add a fix-up child through `revise` (or reword the
+group Commit), then retry. Hook edits remain in the worktree for review; the
+next child begins only from a clean worktree. An interrupted squash resumes from
+its journal: before the reset, after it (the index still holds the WIP tree), or
+after the commit landed (adopted when parent, tree, and message match). `init --migrate` adds only missing child IDs,
 preserving explicit IDs, indentation, group membership, and completion evidence.
 `validate` reports separate task/group counts; `next` returns a child with its
 `group_id`, source bounds, and indentation. Ordered children remain available to
 existing commit/evidence consumers. Identity replacement leaves groups intact.
 
-Children carry commit Outcome/Evidence; groups carry independent Evidence.
+Children carry commit Outcome/Evidence (squash children: their WIP Outcome and
+no Evidence); groups carry independent Evidence and, for squash groups, Outcome.
 Completion must form an ordered prefix. A checked group requires every child
 complete and successful matching group Evidence. A pending group may contain
 completed children (including all its children), but cannot carry group Evidence.
 No child can complete beyond the first uncheckpointed group. Pending children
-cannot carry completion records. Group checkpoints do not create commits.
+cannot carry completion records. Legacy group checkpoints do not create commits;
+squash checkpoints replace their children's WIP commits with the group commit.
 
 Flat executable plans and schema-version-1 journals remain supported. Grouping
 is explicit and must never be inferred or introduced into an in-progress flat
@@ -168,8 +212,10 @@ a group as a commit task. Use the updated package for grouped plans.
 
 # Group assignment and checkpoint protocol
 
-Grouped journals opt into `group_protocol: 1` within execution schema 1. Old flat
-journals omit these optional fields and retain flat behavior. A grouped journal
+Grouped journals opt into `group_protocol: 1` (per-child commits) or `2` (squash
+groups) within execution schema 1. Old flat journals omit these optional fields
+and retain flat behavior; revisions cannot switch between protocols, so plans
+already in progress keep their per-child commits. A grouped journal
 cannot be adopted from checked Markdown alone: retain its original checkpoint
 state. Revisions preserve group IDs/order/membership, checked state, completed
 content, child records, and group Evidence. Never implicitly regroup a flat run.
@@ -196,8 +242,8 @@ python3 <skill-dir>/scripts/workflow.py complete <slug> --group <group-id> --ass
 ```
 
 Missing/wrong/stale scope and advancement beyond the assigned group are refused.
-Child path, verification, staging, commit, evidence, and recovery checks still
-apply. A child interruption retries that same scoped complete operation.
+Child path, staging, commit, evidence, and recovery checks still apply;
+squash children skip verification and hooks. A child interruption retries that same scoped complete operation.
 
 After the worker has returned and every child is journaled, the coordinator
 judges group Done when and closes the assignment:
@@ -211,9 +257,10 @@ Release requires all children complete and no active child transaction. Released
 assignments refuse further child operations. `--accepted` records the agent's
 semantic judgment; the runner independently verifies the child record prefix,
 contiguous commit ancestry, clean identity, and group Verify argv without a shell.
-It journals checkpoint intent/evidence before atomically replacing Markdown,
-then records the group checkpoint before exposing the next group. This creates
-no extra commit. Worker prose/process success never replaces this checkpoint.
+A squash group is then squashed as described above. The runner journals
+checkpoint intent/evidence before atomically replacing Markdown, then records
+the group checkpoint before exposing the next group. Legacy groups create no
+extra commit. Worker prose/process success never replaces this checkpoint.
 
 Failed verification, mutations, drift, and interrupted writes retain the exact
 assignment, evidence, pending digest, and error. Retry the same group-complete;
