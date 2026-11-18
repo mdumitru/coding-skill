@@ -39,7 +39,8 @@ Do not install agents, hooks, or live skills to obtain a missing capability.
    group that gains a child returns to `assigned`; one being checkpointed cannot.
    For a squash group, confirm its Commit still summarizes the whole group
    naturally (fix-ups may have widened it); reword it through `revise` if not.
-7. After confirming the worker ended and semantic acceptance holds, call
+7. After confirming the worker ended and semantic acceptance holds (and with
+   any environment the plan records for the repository's commit hooks), call
    `group-release <slug> --group <id> --assignment <token>`, then
    `group-complete <slug> --group <id> --assignment <token> --accepted`.
    The runner verifies children and integration commands, journals evidence, and

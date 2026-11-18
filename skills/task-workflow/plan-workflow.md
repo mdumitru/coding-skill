@@ -24,7 +24,13 @@ argv. Group metadata uses two spaces and precedes the children.
 
 Every new group is a squash group: it lands as exactly one commit, and its
 Verify (linters, type checks, tests) runs once, at that commit. Choose checks
-that prove the children work together. The group Commit is one natural,
+that prove the children work together. The squash commit also runs the
+repository's commit hooks (read its pre-commit configuration) over every file
+the group changed, so never repeat a hook's check in Verify: where hooks lint
+and type-check, Verify runs only what they skip, typically the tests, and
+never a helper mode that reruns the hooks' type checker. Record any
+environment the hooks need (for example a variable from repository
+instructions) in `## Context and decisions` so `group-complete` receives it. The group Commit is one natural,
 imperative summary of the whole group, never the child descriptions joined
 together; it carries no Body unless the user explicitly asked for commit
 bodies. In a faur organization repository it is `<type>(<scope>): <summary>`
