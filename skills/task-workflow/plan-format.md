@@ -107,7 +107,8 @@ identity, commits, pending tasks, and dirty state; `--markdown` is concise.
 Neither command integrates or removes worktrees. Live skill installation and
 publishing remain separate explicitly requested actions.
 
-Approved changes to pending-task details or decision prose use
+Approved changes and recorded execution decisions (see `execute-workflow.md`)
+to pending-task details or decision prose use
 `workflow.py revise <slug> --content <scratch-file>` while the plan matches its
 recorded state. Revision preserves identity, task IDs/order, checked state, and
 completed-task records. It may add new pending tasks after every completed or

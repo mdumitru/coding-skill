@@ -42,6 +42,13 @@ Right:
 >   audio when available; now it always cuts from the original. Compute aligns
 >   whatever file it receives.
 
+### Questions
+
+Ask questions in one batch, each with the recommended option listed first.
+When a question batch comes back without answers (the user is away, or the
+harness's question timeout fired), take the recommended option for every
+unanswered question, say which defaults were taken, and continue.
+
 ### Completion reports
 
 After completing a task, give a very concise report:

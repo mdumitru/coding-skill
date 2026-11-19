@@ -32,8 +32,10 @@ Do not install agents, hooks, or live skills to obtain a missing capability.
 6. Verify the completed children/assignment with `workflow.py group-next <slug>`.
    Every assigned child must be journaled, identity clean, and no child transaction
    pending. Assess group Done when using persisted acceptance and reported facts;
-   request clarification for material ambiguity. Persist approved handoff decisions
-   in `## Context and decisions` through `workflow.py revise` before release.
+   resolve material ambiguity by the unattended-decisions rule in
+   `execute-workflow.md`, never by asking the user. Persist the worker's
+   reported decisions under `### Execution decisions` in
+   `## Context and decisions` through `workflow.py revise` before release.
    If group acceptance or Verify needs more work, revise to append a fix-up
    child to the group, then resume a worker with the same token. A released
    group that gains a child returns to `assigned`; one being checkpointed cannot.
@@ -84,9 +86,11 @@ and hooks run once when the coordinator squashes it. Run focused checks while
 working when they help, but do not run the full suite per child. Stop after
 this group's children; do not begin the next group's task
 or release/checkpoint the group yourself. Return group/task IDs and outcomes,
-your group acceptance judgment, `checkpoint: pending coordinator`, and any
-handoff decision needing approval. Never return full logs/diffs or transcripts.
-On failure or material ambiguity, stop and name the exact pending command,
+your group acceptance judgment, `checkpoint: pending coordinator`, and every
+decision you made under the unattended-decisions rule in `execute-workflow.md`
+(never ask the user; decide, continue, and report). Never return full
+logs/diffs or transcripts. On failure or a blocker that rule says to stop for,
+stop and name the exact pending command,
 assignment, and plan/journal paths. Preserve all evidence and pending edits.
 
 ## Native harness mappings

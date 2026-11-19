@@ -30,6 +30,20 @@ reuse from launch location. Legacy plans can be migrated with
 before startup and validate with `--runtime`. Checked legacy tasks require
 real commit Outcomes and matching verification Evidence for adoption.
 
+## Unattended decisions
+
+Execution runs while the user is away; a question waits for hours. Never ask
+the user a question (no AskUserQuestion or equivalent) during execution.
+Settle ambiguity from `## Context and decisions` first, especially its
+`### Resolved questions`. Otherwise choose what the plan, repository
+conventions, and the most reversible path recommend, record it under
+`### Execution decisions` in `## Context and decisions` (decision and one-line
+reason) through `workflow.py revise`, and continue. Stop, preserving the exact
+pending state, only when no choice is safe: an irreversible or outward-facing
+action the plan does not authorize, a missing credential or external resource,
+or a contradiction with a recorded decision. The final report lists every
+execution decision so the user can review it.
+
 ## Grouped execution
 
 For plans with Group IDs, read `group-execution.md` completely. This skill
@@ -57,9 +71,9 @@ python3 <task-workflow-dir>/scripts/plan_file.py next <slug> --runtime
 
 Begin chooses the next task in order, checks the clean recorded identity, and
 journals start HEAD. Implement that task within its allowed Paths. Evaluate
-its Done when condition semantically. If materially ambiguous, stop and ask;
-preserve the journal, put the approved decision in scratch Markdown, and call
-`workflow.py revise <slug> --content <scratch-file>` before resuming. Revisions
+its Done when condition semantically. Ambiguity follows the unattended rule
+below: record the decision in scratch Markdown and call
+`workflow.py revise <slug> --content <scratch-file>` before continuing. Revisions
 preserve stable IDs/order, identity, checked state, and completed evidence; they
 may add new pending tasks after every completed or active task.
 Do not bypass drift checks or discard diagnostic state.

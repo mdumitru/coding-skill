@@ -11,6 +11,26 @@ the canonical location from the target repository:
 python3 <task-workflow-dir>/scripts/plan_file.py resolve <slug> --create-parent --json
 ```
 
+## Resolve every question now
+
+Execution runs unattended and never asks the user anything (see
+`execute-workflow.md`), so planning is the only time to ask. After
+investigating, list every decision execution could otherwise stall on:
+ambiguous requirements, design, API, naming, or dependency choices, scope
+boundaries, edge-case behavior, missing credentials or services needed for
+verification, and any destructive or outward-facing step. Settle what the
+repository and its conventions already answer yourself; ask the user the rest
+in as few question batches as possible (Claude Code's AskUserQuestion takes up
+to four per call), each with the recommended option listed first. When a batch
+comes back without answers (the user is away, or the harness's question
+timeout fired), take the recommended option for every unanswered question.
+Record each one under `### Resolved questions` in `## Context and decisions`
+as question, answer, and source (`user` or `default`), so the executor reads
+the outcome rather than re-asking. Do not create the plan while a known
+question is open.
+
+## Write the plan
+
 Prepare UTF-8 Markdown content in a scratch file outside the repository. Include
 a `# TODO:` title, one `## Context and decisions` section, one top-level
 Worktree slug for faur layouts, and ordered top-level unchecked groups. Do not
