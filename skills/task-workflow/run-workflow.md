@@ -24,7 +24,7 @@ this order and reports the choice as `source`:
 
 Anything else is refused; a plan with no journal and no matching worktree or
 branch must be executed first. The helper never creates a branch, and
-`status`, `logs`, `stop`, and `reset` never create a worktree.
+`status`, `logs`, `stop`, `reset`, and `accept` never create a worktree.
 
 A bare `run:` together with exactly one `execute: <plan-slug>` in the same
 request uses that slug (see below). A bare `run:` alone previews the worktree
@@ -42,6 +42,7 @@ python3 <task-workflow-dir>/scripts/preview.py status [<name>]
 python3 <task-workflow-dir>/scripts/preview.py logs [<name>] [--lines N] [--follow]
 python3 <task-workflow-dir>/scripts/preview.py stop [<name>] [--teardown]
 python3 <task-workflow-dir>/scripts/preview.py reset [<name>] [-- <start options>]
+python3 <task-workflow-dir>/scripts/preview.py accept [<name>] [--execute-slug <slug>] [--rerun] [--timeout S]
 ```
 
 Use the same `<name>` for later operations on one preview. The hostname label
@@ -96,13 +97,18 @@ worktree-tools containing real executable files `start`, `status`, `logs`,
   "schema_version": 1,
   "adapter": "example-kind",
   "start_arguments": [{"name": "--example-option", "value": true}],
-  "pairing": {"group": "example-group"}
+  "pairing": {"group": "example-group"},
+  "acceptance": {"timeout_seconds": 3600}
 }
 ```
 
 `adapter` is a kebab-case kind. `start_arguments` (optional) declares the only
 long options accepted after `--`; `value` says whether one value follows.
-`pairing` (optional) declares a cooperating-service group. Unknown fields,
+`pairing` (optional) declares a cooperating-service group. `acceptance`
+(optional) declares the acceptance step described below; `timeout_seconds` is
+an integer from 60 to 43200, and a declared step also requires a real
+executable `accept` in worktree-tools. Without `acceptance`, `accept` is never
+required. Unknown fields,
 another schema version, or a missing/non-executable/symlinked entrypoint fail
 with an actionable diagnostic. Entrypoints may use repo-owned shared modules.
 
@@ -156,6 +162,93 @@ data belongs in `details`, which reports redact and bound. Startup succeeds
 only for a successful, running, ready response with at least one service and a
 `pairing` that echoes the declared group (or is absent when none is declared).
 
+## Acceptance
+
+`accept` tests a preview end to end through the repository's own
+`worktree-tools/accept`. It resolves `<name>` like `status`. With
+`--execute-slug <slug>` it first audits that execution, as
+`run --execute-slug` does. A repository without protocol.json or without a
+declared `acceptance` prints `"acceptance": "not-declared"`, exits 0, and
+starts nothing.
+
+Otherwise, holding an `fcntl.flock` on `acceptance.lock` in the runtime
+directory for the whole run (a held lock means another run is in progress:
+exit 2), the runner:
+
+1. Recovers an attempt still `running` behind the free lock: its runner died,
+   so it becomes `interrupted`, does not count, and the same attempt number
+   runs again. Leftover output moves aside to `attempt-N.interrupted-K/`.
+2. Applies the attempt cap (`--execute-slug` only): at most 2 completed
+   attempts (`passed`, `failed`, or `error`) per journal. A third is refused
+   with exit 2 unless `--rerun`, which only an explicit user request
+   authorizes. A standalone `accept` has no cap.
+3. Refreshes the preview so it runs the commit under test. When the target
+   worktree's `git rev-parse HEAD` differs from the journal's `preview_head`,
+   or none is recorded, it stops the preview keeping its data, starts it again
+   with the recorded start options (else the run intent's), and records the new
+   `preview_head`. When they are equal it reuses a ready running preview or
+   starts a stopped one. A standalone `accept` on a dirty worktree tests the
+   working tree, and the result's `note` says so.
+4. Creates `acceptance/attempt-N/` (mode 0700) in the runtime directory and runs
+   the adapter with the standard lifecycle argv plus the attempt and that
+   directory:
+
+   ```text
+   accept --plan-slug SLUG --hostname SLUG.localhost --task-id ID --state-dir ABSOLUTE_PATH --json --attempt N --output-dir ABSOLUTE_PATH
+   ```
+
+   The adapter writes its reports only inside `--output-dir`; the runner keeps
+   the adapter's stderr there as `adapter-stderr.log`. The adapter runs with
+   the declared `timeout_seconds`; `--timeout` may only lower it, and the
+   runner adds no limit of its own. On timeout the runner kills the process
+   group it started for the adapter; it signals nothing else.
+
+The adapter answers with one envelope on stdout:
+
+```json
+{
+  "schema_version": 1,
+  "operation": "accept",
+  "success": false,
+  "plan_slug": "SLUG",
+  "task_id": "IMMUTABLE-ID",
+  "worktree": "/canonical/task/worktree",
+  "runtime_id": "rt-…",
+  "status": "failed",
+  "summary": {"passed": 41, "failed": 1, "flaky": 0, "skipped": 2},
+  "failures": [{"title": "short failure title", "location": "where it failed"}],
+  "report": {"path": "/ABSOLUTE/OUTPUT/DIR/report-file"},
+  "details": {}
+}
+```
+
+Every field is required. `status` is `passed`, `failed`, or `error`, and
+`success` must equal `status == "passed"`. Identity fields must match, as for
+lifecycle responses. `summary` holds non-negative integer counts. `failures`
+lists at most 100 items of bounded `title` and `location` (a string or null).
+`report.path` is an absolute path to an existing file or directory strictly
+inside `--output-dir`; `report` may be null only for `error`. `details` is
+redacted and bounded like lifecycle details. Exit 0 is required for `passed`
+and `failed`; any other exit, a reported `error`, an invalid envelope, a
+missing report, or a timeout yields `error`.
+
+The runner prints one JSON report like `run`, plus `acceptance` (`passed`,
+`failed`, `error`, or `not-declared`), `attempt`, `summary`, `failures`,
+`report`, `preview_restarted`, the preview `services`, `head`, `journal`,
+`output_dir`, `error`, and the adapter's redacted `adapter_details`. Exit codes:
+`passed` and `not-declared` exit 0, `failed` exits 1, and `error` exits 2, as
+does any refusal (held lock, attempt cap, failed audit, failed preview start)
+with a stderr diagnostic. With `--execute-slug`, a `passed` result also
+discharges a pending run intent for that slug, since the preview is left
+running.
+
+The journal acceptance.json (mode 0600, replaced atomically) holds
+`schema_version`, `plan_slug`, `preview_head`, and `attempts[]`; each attempt
+records `n`, `head`, `started_at`, `ended_at`, `status` (also `running` or
+`interrupted`), `summary`, `failures`, `report`, and `error`. Corrupt or
+symlinked journals are preserved and refused. No plan lock is held while the
+adapter runs.
+
 ## Identity and hostname
 
 The hostname is exactly `<plan-slug>.localhost`, even when faur chose a
@@ -180,10 +273,14 @@ Runtime records never live in tracked sources or `_plans/.state/`:
   the repository's local exclude file
 
 Each directory holds a runtime record (mode 0600), an O_EXCL lock, and a
-`state/` directory (mode 0700) passed as `--state-dir`. Only adapters store
+`state/` directory (mode 0700) passed as `--state-dir`; repositories that
+declare acceptance also get acceptance.json, `acceptance.lock`, and
+`acceptance/attempt-N/` there, beside the runtime record and never in
+`_plans/.state/`. Only adapters store
 secrets, in their own permission-restricted files under that directory.
 Records carry schema version, runtime and task identity, canonical worktree,
 adapter kind, phase, validated start options, and redacted services. They are
 replaced atomically. Corrupt, foreign, or symlinked state and leftover locks
 are preserved and reported, never discarded. The runner never signals
-processes itself; adapters own their processes and verify their own PIDs.
+processes itself, except killing a timed-out `accept` adapter's own process
+group; adapters own their processes and verify their own PIDs.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run, inspect, stop, and reset the repository preview of a plan, worktree, or branch.
+"""Run, inspect, stop, reset, and acceptance-test the repository preview of a plan, worktree, or branch.
 
 A name resolves, in order, to an executed plan's recorded task worktree, an
 existing worktree (by faur name or branch), or — for `run` in a faur workspace
@@ -9,17 +9,21 @@ This helper never commits, creates branches, or changes plan checkboxes.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,6 +40,8 @@ INTENT_PHASES = frozenset({'pending', 'starting', 'discharged'})
 DEFAULT_FAUR = ['faur', 'worktree']
 MAX_LABEL = 63
 UNSAFE_NAME = re.compile(r'[\x00-\x20\x7f]')
+STDERR_LOG = 'adapter-stderr.log'
+ACCEPT_EXIT = {'passed': 0, 'not-declared': 0, 'failed': 1, 'error': 2}
 
 
 @dataclass(frozen=True)
@@ -524,6 +530,209 @@ def run(run_slug: str | None, execute_slugs: list[str], start_args: list[str], *
     return result
 
 
+@contextmanager
+def acceptance_lock(paths: pp.RuntimePaths, slug: str) -> Iterator[None]:
+    """flock, not O_EXCL: the kernel releases it when the runner dies, so a running attempt behind a free lock was interrupted."""
+    pp.ensure_runtime_dirs(paths)
+    lock = paths.acceptance_lock
+    if lock.is_symlink():
+        raise StateError(f'refusing symlinked acceptance lock: {lock}')
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise StateError(f'cannot open acceptance lock {lock}: {exc}') from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise StateError(f'acceptance lock is not a regular file: {lock}')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise StateError(f'another acceptance run for {slug} is in progress (lock held: {lock}); wait for it to finish') from exc
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps({'pid': os.getpid()}).encode())
+        yield
+    finally:
+        os.close(fd)
+
+
+def load_journal(paths: pp.RuntimePaths, slug: str) -> pp.AcceptanceJournal:
+    if paths.journal.is_symlink():
+        raise StateError(f'refusing symlinked acceptance journal: {paths.journal}; preserved for review')
+    if not paths.journal.exists():
+        return pp.AcceptanceJournal(pp.SCHEMA_VERSION, slug)
+    return pp.check_acceptance_journal(pp.read_json_file(paths.journal, 'acceptance journal'), slug)
+
+
+def save_journal(paths: pp.RuntimePaths, journal: pp.AcceptanceJournal) -> pp.AcceptanceJournal:
+    journal = replace(journal, updated_at=pp.now())
+    atomic_write(paths.journal, json.dumps(journal.to_json(), sort_keys=True, indent=2) + '\n')
+    os.chmod(paths.journal, 0o600)
+    return journal
+
+
+def attempt_directory(paths: pp.RuntimePaths, attempt: int) -> tuple[Path, Path | None]:
+    """A fresh private <runtime-dir>/acceptance/attempt-N/; leftovers of an interrupted run are moved aside, never deleted."""
+    root = pp.safe_child(paths.directory, paths.acceptance_dir.name)
+    root.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(root, 0o700)
+    directory = pp.safe_child(root, f'attempt-{attempt}')
+    moved: Path | None = None
+    if directory.exists():
+        index = 1
+        while (root / f'attempt-{attempt}.interrupted-{index}').exists():
+            index += 1
+        moved = pp.safe_child(root, f'attempt-{attempt}.interrupted-{index}')
+        directory.rename(moved)
+    directory.mkdir(mode=0o700)
+    return directory, moved
+
+
+def recorded_start_args(target: Target) -> list[str]:
+    """Restart with the options the preview was started with, else the combined request's recorded ones."""
+    record = pp.load_record(target.paths, target.identity)
+    if record is not None:
+        return list(record.start_args)
+    intent = load_intent(target.plan) if target.plan is not None else None
+    return list(intent['start_args']) if intent else []  # type: ignore[arg-type]
+
+
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    """The adapter runs in its own session, so its group holds only processes it started."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        process.kill()
+    process.wait()
+
+
+def _tail(path: Path, limit: int = pp.MAX_TEXT) -> str:
+    try:
+        with path.open('rb') as stream:
+            stream.seek(max(0, path.stat().st_size - limit))
+            return stream.read().decode('utf-8', 'replace').strip()
+    except OSError:
+        return ''
+
+
+def invoke_acceptance(target: Target, attempt: int, output_dir: Path, *, timeout: float) -> tuple[Invocation | None, str | None]:
+    """Run worktree-tools/accept with its declared timeout; output goes to files, so a chatty or hung suite cannot block the runner."""
+    executable = pp.adapter_executable(target.task_root, pp.ACCEPT)
+    argv = pp.acceptance_argv(executable, target.identity, target.paths.state_dir, attempt, output_dir)
+    stderr_path = output_dir / STDERR_LOG
+    started = time.monotonic()
+    with tempfile.TemporaryFile() as stdout, open(os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as stderr:
+        try:
+            process = subprocess.Popen(argv, cwd=target.task_root, env=pp.lifecycle_env(target.identity, os.environ),
+                                       stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
+        except OSError as exc:
+            raise StateError(f'cannot execute {executable}: {exc}') from exc
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(process)
+            return None, f'accept timed out after {timeout:g}s; its process group was killed; stderr: {stderr_path}'
+        except BaseException:
+            _kill_group(process)
+            raise
+        stdout.seek(0)
+        output = stdout.read(pp.MAX_JSON_BYTES + 1).decode('utf-8', 'replace')
+    duration = time.monotonic() - started
+    LOGGER.debug('accept exited %s in %.3fs', code, duration)
+    return Invocation(code, output, _tail(stderr_path), duration), None
+
+
+def acceptance_outcome(target: Target, invocation: Invocation, output_dir: Path) -> tuple[str, pp.AcceptanceResponse | None, str | None]:
+    """Classify one finished adapter run; any envelope or report problem is an error, never a pass."""
+    try:
+        data = pp.parse_json_text(invocation.stdout, 'accept response')
+        response = pp.parse_acceptance_response(data, target.identity, output_dir)
+    except StateError as exc:
+        stderr = pp.bounded(invocation.stderr, 1000)
+        return 'error', None, f'accept exited {invocation.exit_code} without a valid envelope: {exc}' + (f'; stderr: {stderr}' if stderr else '')
+    status, error = pp.acceptance_result(response, invocation.exit_code)
+    if response.report is not None:
+        report_path = Path(response.report)
+        if not report_path.exists() or not pp.is_within(output_dir.resolve(), report_path.resolve()):
+            status, error = 'error', f'accept report {report_path} is missing or resolves outside {output_dir}' + (f'; {error}' if error else '')
+    return status, response, error
+
+
+def accept(name: str | None, execute_slugs: list[str], *, rerun: bool = False, timeout: float | None = None,
+           runner: list[str] | None = None) -> tuple[dict[str, object], int]:
+    """Start or refresh the preview, run the repository acceptance once, and journal the attempt."""
+    slug = resolve_run_slug(name, execute_slugs)
+    if execute_slugs:
+        assert slug is not None
+        target = resolve_target(slug, plan_only=True)
+        from completion import audit
+        with working_directory(target.task_root):
+            audit(slug)
+    else:
+        target = resolve_target(slug, runner=runner)
+    declared = pp.safe_child(target.task_root, pp.TOOLS_DIR, pp.PROTOCOL_FILE).exists()
+    protocol = pp.load_protocol(target.task_root) if declared else None
+    if protocol is None or protocol.acceptance_timeout is None:
+        record = pp.load_record(target.paths, target.identity)
+        result = report(target, 'accept', None, 0.0, phase=record.phase if record else 'absent',
+                        note='repository declares no acceptance step' if declared else 'repository does not support previews')
+        result.update(acceptance='not-declared', attempt=None, summary=None, failures=[], report=None, preview_restarted=False)
+        return result, 0
+    limit = pp.acceptance_timeout(protocol.acceptance_timeout, timeout)
+    label = target.identity.plan_slug
+    notes: list[str] = []
+    with acceptance_lock(target.paths, label):
+        journal, recovered = pp.recover_interrupted(load_journal(target.paths, label), pp.now())
+        if recovered:
+            journal = save_journal(target.paths, journal)
+            notes.append(f'recovered interrupted attempt {", ".join(map(str, recovered))}; it does not count')
+        attempt, refusal = pp.next_attempt(journal, capped=bool(execute_slugs), rerun=rerun)
+        if refusal:
+            raise StateError(refusal)
+        assert attempt is not None
+        head = git_output(target.task_root, 'rev-parse', 'HEAD')
+        if git_output(target.task_root, 'status', '--porcelain'):
+            notes.append(f'worktree has uncommitted changes: acceptance tested the working tree, not only HEAD {head[:12]}')
+        start_args = recorded_start_args(target)
+        restart = pp.needs_restart(head, journal.preview_head)
+        if restart:
+            stop_runtime(target, teardown=False, timeout=DEFAULT_TIMEOUT)
+        preview_result = start_runtime(target, start_args, timeout=DEFAULT_TIMEOUT)
+        if restart:
+            journal = save_journal(target.paths, replace(journal, preview_head=head))
+        output_dir, moved = attempt_directory(target.paths, attempt)
+        if moved is not None:
+            notes.append(f'previous attempt-{attempt} output moved to {moved}')
+        current = pp.AcceptanceAttempt(attempt, head, pp.now())
+        journal = save_journal(target.paths, replace(journal, attempts=(*journal.attempts, current)))
+        invocation, error = invoke_acceptance(target, attempt, output_dir, timeout=limit)
+        response: pp.AcceptanceResponse | None = None
+        status = 'error'
+        if invocation is not None:
+            status, response, error = acceptance_outcome(target, invocation, output_dir)
+        finished = replace(current, status=status, ended_at=pp.now(), summary=response.summary if response else None,
+                           failures=response.failures if response else (), report=response.report if response else None,
+                           error=pp.bounded(error) if error else None)
+        journal = save_journal(target.paths, replace(journal, attempts=(*journal.attempts[:-1], finished)))
+    result = dict(preview_result)
+    result.update(operation='accept', success=status == 'passed', acceptance=status, attempt=attempt, summary=finished.summary,
+                  failures=[asdict(f) for f in finished.failures], report=finished.report, error=finished.error,
+                  preview_restarted=restart, head=head, journal=str(target.paths.journal), output_dir=str(output_dir),
+                  timeout_seconds=limit, duration_seconds=round(invocation.duration, 3) if invocation else limit,
+                  adapter_details=response.details if response else {}, note='; '.join(notes) or None)
+    if execute_slugs and status == 'passed' and target.plan is not None:
+        with plan_lock(target.plan):
+            intent = load_intent(target.plan)
+            if intent is not None and intent['phase'] != 'discharged':
+                intent['phase'], intent['error'] = 'discharged', None
+                intent.setdefault('discharged_at', pp.now())
+                save_intent(target.plan, intent)
+            if intent is not None:
+                result['intent'] = 'discharged'
+    return result, ACCEPT_EXIT[status]
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Repository start options follow a literal --.')
     parser.add_argument('-v', '--verbose', action='store_true')
@@ -544,6 +753,12 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument('--teardown', action='store_true', help='delete every owned resource')
     for p in (run_parser, *[sub.choices[n] for n in ('status', 'logs', 'stop', 'reset')]):
         p.add_argument('--timeout', type=float, default=DEFAULT_TIMEOUT, help='seconds per adapter call')
+    accept_parser = sub.add_parser('accept', help='start or refresh the preview and run the repository acceptance step')
+    accept_parser.add_argument('slug', nargs='?', help='plan slug, worktree name, or branch (default: current worktree)')
+    accept_parser.add_argument('--execute-slug', action='append', default=[], help='audit this execution first and cap its attempts')
+    accept_parser.add_argument('--rerun', action='store_true', help='allow an attempt beyond the execution cap (explicit user request only)')
+    accept_parser.add_argument('--timeout', type=float, default=None, help='seconds; may only lower the declared acceptance timeout')
+    for p in (run_parser, accept_parser, *[sub.choices[n] for n in ('status', 'logs', 'stop', 'reset')]):
         p.add_argument('--faur-argv', default=json.dumps(DEFAULT_FAUR), help='JSON executable argv prefix')
     return parser
 
@@ -565,6 +780,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(record_intent(slug, start_args or []), sort_keys=True))
             return 0
         runner = json_strings(args.faur_argv, 'faur argv')
+        if args.operation == 'accept':
+            outcome, code = accept(args.slug, args.execute_slug, rerun=args.rerun, timeout=args.timeout, runner=runner)
+            if code:
+                LOGGER.error('acceptance %s: %s', outcome['acceptance'], outcome.get('error') or 'see failures and report')
+            print(json.dumps(outcome, sort_keys=True))
+            return code
         if args.operation == 'logs':
             return logs_runtime(resolve_target(args.slug, runner=runner), lines=args.lines, follow=args.follow, timeout=args.timeout)
         if args.operation == 'run':

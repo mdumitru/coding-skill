@@ -209,6 +209,203 @@ class PureDecisionTests(unittest.TestCase):
         self.assertFalse(pp.is_within(Path('/a'), Path('/ab')))
 
 
+OUTPUT = Path('/runs/example/acceptance/attempt-1')
+
+
+def accept_envelope(ident: pp.RuntimeIdentity, **overrides: object) -> dict[str, object]:
+    data: dict[str, object] = {'schema_version': 1, 'operation': 'accept', 'success': True, 'plan_slug': ident.plan_slug,
+                               'task_id': ident.task_id, 'worktree': ident.worktree, 'runtime_id': ident.runtime_id,
+                               'status': 'passed', 'summary': {'passed': 3, 'failed': 0, 'flaky': 1, 'skipped': 2},
+                               'failures': [], 'report': {'path': str(OUTPUT / 'report/index.html')},
+                               'details': {'suite_token': 'abc', 'note': 'ok'}}
+    data.update(overrides)
+    return data
+
+
+def attempt(n: int, status: str = 'passed', **overrides: object) -> dict[str, object]:
+    data: dict[str, object] = {'n': n, 'head': 'a' * 40, 'started_at': '2026-01-01T00:00:00Z',
+                               'ended_at': None if status == 'running' else '2026-01-01T00:01:00Z', 'status': status,
+                               'summary': None, 'failures': [], 'report': None, 'error': None}
+    data.update(overrides)
+    return data
+
+
+def journal(*attempts: dict[str, object], **overrides: object) -> dict[str, object]:
+    data: dict[str, object] = {'schema_version': 1, 'plan_slug': 'example', 'preview_head': 'a' * 40,
+                               'attempts': list(attempts), 'updated_at': ''}
+    data.update(overrides)
+    return data
+
+
+class AcceptanceDecisionTests(unittest.TestCase):
+    def test_acceptance_declaration_bounds(self) -> None:
+        self.assertIsNone(pp.parse_protocol(protocol_data()).acceptance_timeout)
+        for value in (pp.ACCEPTANCE_TIMEOUT_MIN, 3600, pp.ACCEPTANCE_TIMEOUT_MAX):
+            with self.subTest(value=value):
+                self.assertEqual(pp.parse_protocol(protocol_data(acceptance={'timeout_seconds': value})).acceptance_timeout, value)
+        for acceptance, message in (({'timeout_seconds': 59}, 'from 60 to 43200'), ({'timeout_seconds': 43201}, 'from 60'),
+                                    ({'timeout_seconds': True}, 'integer'), ({'timeout_seconds': '600'}, 'integer'),
+                                    ({'timeout_seconds': 600.0}, 'integer'), ({}, 'timeout_seconds'), (600, 'timeout_seconds'),
+                                    ({'timeout_seconds': 600, 'command': 'x'}, 'timeout_seconds')):
+            with self.subTest(acceptance=acceptance), self.assertRaisesRegex(StateError, message):
+                pp.parse_protocol(protocol_data(acceptance=acceptance))
+
+    def test_acceptance_argv_and_timeout(self) -> None:
+        ident = identity()
+        argv = pp.acceptance_argv(Path('/r/worktree-tools/accept'), ident, Path('/s'), 2, OUTPUT)
+        self.assertEqual(argv, pp.lifecycle_argv(Path('/r/worktree-tools/accept'), ident, Path('/s')) + ['--attempt', '2', '--output-dir', str(OUTPUT)])
+        for n, output, message in ((0, OUTPUT, 'positive'), (True, OUTPUT, 'positive'), (1, Path('rel'), 'absolute')):
+            with self.subTest(n=n, output=output), self.assertRaisesRegex(StateError, message):
+                pp.acceptance_argv(Path('/t'), ident, Path('/s'), n, output)
+        for requested, expected in ((None, 600.0), (30, 30.0), (0.5, 0.5), (900, 600.0)):
+            with self.subTest(requested=requested):
+                self.assertEqual(pp.acceptance_timeout(600, requested), expected)
+        for requested in (0, -1, float('nan'), float('inf'), True):
+            with self.subTest(requested=requested), self.assertRaisesRegex(StateError, 'positive'):
+                pp.acceptance_timeout(600, requested)
+
+    def test_acceptance_response_is_parsed_and_redacted(self) -> None:
+        ident = identity()
+        response = pp.parse_acceptance_response(accept_envelope(ident), ident, OUTPUT)
+        self.assertEqual((response.status, response.success, response.report), ('passed', True, str(OUTPUT / 'report/index.html')))
+        self.assertEqual(response.summary, {'passed': 3, 'failed': 0, 'flaky': 1, 'skipped': 2})
+        self.assertEqual(response.details, {'suite_token': '<redacted>', 'note': 'ok'})
+        failed = pp.parse_acceptance_response(accept_envelope(
+            ident, success=False, status='failed', report={'path': str(OUTPUT / 'sub/../r.json')},
+            failures=[{'title': 'login token=abc ' + 'x' * 2000, 'location': 'spec.ts:3'}, {'title': 'cart', 'location': None}]), ident, OUTPUT)
+        self.assertEqual(failed.report, str(OUTPUT / 'r.json'))
+        self.assertNotIn('abc', failed.failures[0].title)
+        self.assertLess(len(failed.failures[0].title), 1100)
+        self.assertEqual(failed.failures[1], pp.Failure('cart', None))
+        errored = pp.parse_acceptance_response(accept_envelope(ident, success=False, status='error', report=None), ident, OUTPUT)
+        self.assertIsNone(errored.report)
+
+    def test_acceptance_response_rejects_identity_and_shape(self) -> None:
+        ident = identity()
+        foreign = identity(task_id='other')
+        no_details = accept_envelope(ident)
+        del no_details['details']
+        cases = [
+            ([], 'JSON object'),
+            (accept_envelope(ident, schema_version=2), 'incompatible'),
+            (accept_envelope(ident, schema_version=True), 'incompatible'),
+            (accept_envelope(ident, extra=1), 'unknown'),
+            (no_details, 'missing required fields: details'),
+            (accept_envelope(ident, operation='start'), 'operation'),
+            (accept_envelope(ident, task_id='other'), 'foreign'),
+            (accept_envelope(ident, plan_slug='other'), 'foreign'),
+            (accept_envelope(ident, worktree='/elsewhere'), 'foreign'),
+            (accept_envelope(ident, runtime_id=foreign.runtime_id), 'foreign'),
+            (accept_envelope(ident, status='running'), 'status'),
+            (accept_envelope(ident, success='yes'), 'boolean'),
+            (accept_envelope(ident, success=False), 'contradicts'),
+            (accept_envelope(ident, success=True, status='failed'), 'contradicts'),
+            (accept_envelope(ident, summary={'passed': 1}), 'exactly'),
+            (accept_envelope(ident, summary={'passed': -1, 'failed': 0, 'flaky': 0, 'skipped': 0}), 'non-negative'),
+            (accept_envelope(ident, summary={'passed': True, 'failed': 0, 'flaky': 0, 'skipped': 0}), 'non-negative'),
+            (accept_envelope(ident, failures={}), 'list'),
+            (accept_envelope(ident, failures=[{'title': 't', 'location': 'l'}] * (pp.MAX_ITEMS + 1)), 'at most'),
+            (accept_envelope(ident, failures=[{'title': 't'}]), 'title and location'),
+            (accept_envelope(ident, failures=[{'title': '', 'location': None}]), 'empty'),
+            (accept_envelope(ident, failures=[{'title': 1, 'location': None}]), 'string'),
+            (accept_envelope(ident, report=None), 'null only for status error'),
+            (accept_envelope(ident, report='/x'), 'report must be'),
+            (accept_envelope(ident, report={'path': 'relative/report'}), 'absolute'),
+            (accept_envelope(ident, report={'path': '/tmp/report.html'}), 'inside the output directory'),
+            (accept_envelope(ident, report={'path': str(OUTPUT / '../attempt-2/r')}), 'inside the output directory'),
+            (accept_envelope(ident, report={'path': str(OUTPUT)}), 'inside the output directory'),
+            (accept_envelope(ident, report={'path': str(OUTPUT / 'r'), 'url': 'x'}), 'report must be'),
+            (accept_envelope(ident, details=[]), 'details'),
+        ]
+        for data, message in cases:
+            with self.subTest(message=message, data=str(data)[:200]), self.assertRaisesRegex(StateError, message):
+                pp.parse_acceptance_response(data, ident, OUTPUT)
+
+    def test_acceptance_result_requires_exit_zero(self) -> None:
+        ident = identity()
+        passed = pp.parse_acceptance_response(accept_envelope(ident), ident, OUTPUT)
+        failed = pp.parse_acceptance_response(accept_envelope(ident, success=False, status='failed'), ident, OUTPUT)
+        errored = pp.parse_acceptance_response(accept_envelope(ident, success=False, status='error', report=None, details={'error': 'db down'}), ident, OUTPUT)
+        for response, code, status, message in ((passed, 0, 'passed', None), (failed, 0, 'failed', None),
+                                                (passed, 1, 'error', 'exited 1 but reported passed'),
+                                                (failed, 3, 'error', 'exited 3 but reported failed'),
+                                                (errored, 0, 'error', 'db down'), (errored, 2, 'error', 'exit 2')):
+            with self.subTest(status=response.status, code=code):
+                result, error = pp.acceptance_result(response, code)
+                self.assertEqual(result, status)
+                if message is None:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn(message, error or '')
+
+    def test_journal_validation(self) -> None:
+        data = journal(attempt(1, 'interrupted'), attempt(1, 'failed', summary={'passed': 1, 'failed': 1, 'flaky': 0, 'skipped': 0},
+                                                           failures=[{'title': 't', 'location': None}], report='/r'), attempt(2, 'running'))
+        parsed = pp.check_acceptance_journal(data, 'example')
+        self.assertEqual([(a.n, a.status) for a in parsed.attempts], [(1, 'interrupted'), (1, 'failed'), (2, 'running')])
+        self.assertEqual(parsed.to_json(), data)
+        self.assertEqual(pp.check_acceptance_journal(journal(preview_head=None), 'example').preview_head, None)
+        cases = [
+            ([], 'corrupt'),
+            ({**journal(), 'extra': 1}, 'corrupt'),
+            (journal(schema_version=2), 'incompatible'),
+            (journal(plan_slug='other'), 'belongs to'),
+            (journal(preview_head=''), 'preview_head'),
+            (journal(attempts={}), 'corrupt'),
+            (journal(attempt(2)), 'out of sequence'),
+            (journal(attempt(1), attempt(1)), 'out of sequence'),
+            (journal(attempt(1, 'running'), attempt(1)), 'running attempt before'),
+            (journal(attempt(1, 'dancing')), 'known status'),
+            (journal(attempt(0)), 'positive'),
+            (journal(attempt(1, ended_at=None)), 'ended_at'),
+            (journal(attempt(1, 'running', ended_at='x')), 'ended_at'),
+            (journal(attempt(1, head='')), 'head'),
+            (journal(attempt(1, report=3)), 'report'),
+            (journal(attempt(1, summary={'passed': 1})), 'summary'),
+            (journal({**attempt(1), 'extra': 1}), 'requires exactly'),
+        ]
+        for value, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(StateError, message):
+                pp.check_acceptance_journal(value, 'example')
+
+    def test_interrupted_attempts_are_recovered_and_do_not_count(self) -> None:
+        running = pp.check_acceptance_journal(journal(attempt(1, 'failed'), attempt(2, 'running')), 'example')
+        self.assertIn('still running', pp.next_attempt(running, capped=False, rerun=False)[1] or '')
+        recovered, numbers = pp.recover_interrupted(running, 'now')
+        self.assertEqual(numbers, (2,))
+        self.assertEqual((recovered.attempts[1].status, recovered.attempts[1].ended_at), ('interrupted', 'now'))
+        self.assertIn('does not count', recovered.attempts[1].error or '')
+        self.assertEqual(running.attempts[1].status, 'running')
+        self.assertEqual(pp.recover_interrupted(recovered, 'later'), (recovered, ()))
+        self.assertEqual(pp.next_attempt(recovered, capped=True, rerun=False), (2, None))
+
+    def test_attempt_cap_applies_to_execute_mode_only(self) -> None:
+        empty = journal()
+        one = journal(attempt(1, 'failed'))
+        two = journal(attempt(1, 'failed'), attempt(2, 'error'))
+        two_interrupted = journal(attempt(1, 'failed'), attempt(2, 'interrupted'), attempt(2, 'interrupted'))
+        three = journal(attempt(1, 'failed'), attempt(2, 'failed'), attempt(3, 'passed'))
+        cases = [(empty, True, False, 1), (one, True, False, 2), (two_interrupted, True, False, 2),
+                 (two, True, False, None), (two, True, True, 3), (two, False, False, 3),
+                 (three, True, False, None), (three, True, True, 4), (three, False, False, 4)]
+        for data, capped, rerun, expected in cases:
+            parsed = pp.check_acceptance_journal(data, 'example')
+            with self.subTest(attempts=[a.status for a in parsed.attempts], capped=capped, rerun=rerun):
+                n, error = pp.next_attempt(parsed, capped=capped, rerun=rerun)
+                self.assertEqual(n, expected)
+                if expected is None:
+                    self.assertIn('--rerun', error or '')
+                else:
+                    self.assertIsNone(error)
+
+    def test_restart_decision(self) -> None:
+        for head, preview_head, expected in (('a' * 40, None, True), ('a' * 40, 'b' * 40, True), ('a' * 40, 'a' * 40, False)):
+            with self.subTest(preview_head=preview_head):
+                self.assertEqual(pp.needs_restart(head, preview_head), expected)
+        with self.assertRaisesRegex(StateError, 'HEAD'):
+            pp.needs_restart('', 'a')
+
+
 class PersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -234,6 +431,32 @@ class PersistenceTests(unittest.TestCase):
         write_tools(self.task, protocol_data(schema_version=9))
         with self.assertRaisesRegex(StateError, 'incompatible'):
             pp.load_protocol(self.task)
+
+    def test_declared_acceptance_requires_a_real_accept_executable(self) -> None:
+        write_tools(self.task, protocol_data(acceptance={'timeout_seconds': 600}))
+        with self.assertRaisesRegex(StateError, 'acceptance tool: worktree-tools/accept'):
+            pp.load_protocol(self.task)
+        accept = self.task / pp.TOOLS_DIR / 'accept'
+        outside = self.root / 'accept'
+        outside.write_text(LIFECYCLE_SCRIPT)
+        outside.chmod(0o755)
+        accept.symlink_to(outside)
+        with self.assertRaisesRegex(StateError, 'symlink'):
+            pp.load_protocol(self.task)
+        accept.unlink()
+        accept.write_text(LIFECYCLE_SCRIPT)
+        accept.chmod(0o644)
+        with self.assertRaisesRegex(StateError, 'worktree-tools/accept'):
+            pp.load_protocol(self.task)
+        accept.chmod(0o755)
+        self.assertEqual(pp.load_protocol(self.task).acceptance_timeout, 600)
+        accept.unlink()
+        write_tools(self.task)
+        self.assertIsNone(pp.load_protocol(self.task).acceptance_timeout)
+        paths = pp.runtime_paths(self.root / 'workspace', 'example', faur=True)
+        self.assertEqual((paths.journal.name, paths.acceptance_lock.name, paths.acceptance_dir.name),
+                         ('acceptance.json', 'acceptance.lock', 'acceptance'))
+        self.assertEqual({paths.journal.parent, paths.acceptance_dir.parent}, {paths.state_dir.parent})
 
     def test_symlink_escapes_are_refused(self) -> None:
         outside = self.root / 'outside'

@@ -231,6 +231,20 @@ Runtime records live in the workspace `_runs/` (plain repositories: an ignored
 runtimes on one hostname. `stop` keeps restartable data, `stop --teardown`
 deletes owned resources, and `reset` recreates fresh state.
 
+A repository may also declare an acceptance step, `"acceptance":
+{"timeout_seconds": N}` (60 to 43200) in `protocol.json`, backed by an
+executable `worktree-tools/accept`. `preview.py accept [<name>]` starts the
+preview, or restarts it keeping data when HEAD moved since it last started it,
+then runs `accept` with `--attempt N --output-dir <runtime-dir>/acceptance/attempt-N`
+under the declared timeout. The adapter answers with a versioned envelope
+(`passed`, `failed`, or `error`, plus a summary, bounded failures, and a report
+path inside the output directory). Attempts are journaled in the runtime
+directory's `acceptance.json`; a runner that dies mid-attempt leaves it
+`interrupted`, and it is retried under the same number. With `--execute-slug`
+the execution is audited first and at most two attempts complete unless
+`--rerun` is given on explicit request. `passed` and `not-declared` exit 0,
+`failed` exits 1, and `error` exits 2.
+
 An exact `finish` or `finish in <branch>` goes through
 `skills/worktree-workflow/scripts/finish.py`: faur context, faur dry-run,
 owned preview teardown, then the real faur finish. Dry-run never tears down;

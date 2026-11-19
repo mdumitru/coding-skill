@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
@@ -25,6 +26,7 @@ from state_io import StateError, atomic_write, exclusive_lock
 
 SCHEMA_VERSION = 1
 LIFECYCLE = ('start', 'status', 'logs', 'stop', 'reset')
+ACCEPT = 'accept'
 TOOLS_DIR = 'worktree-tools'
 PROTOCOL_FILE = 'protocol.json'
 FAUR_RUNS = '_runs'
@@ -36,7 +38,7 @@ TASK_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 OPTION_RE = re.compile(r'^--[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
 STATUSES = frozenset({'starting', 'running', 'stopped', 'absent', 'failed'})
 RECORD_PHASES = frozenset({'starting', 'running', 'stopping', 'stopped', 'failed', 'tearing-down', 'torn-down'})
-PROTOCOL_KEYS = frozenset({'schema_version', 'adapter', 'start_arguments', 'pairing', 'description'})
+PROTOCOL_KEYS = frozenset({'schema_version', 'adapter', 'start_arguments', 'pairing', 'description', 'acceptance'})
 ENVELOPE_KEYS = frozenset({'schema_version', 'operation', 'success', 'plan_slug', 'task_id', 'worktree', 'runtime_id',
                            'status', 'readiness', 'services', 'pairing', 'details'})
 MAX_JSON_BYTES = 256 * 1024
@@ -46,6 +48,18 @@ MAX_DEPTH = 6
 SECRET_KEY = re.compile(r'pass(?:word|wd)?|secret|token|credential|api[-_]?key|private[-_]?key|auth|cookie|session', re.I)
 SECRET_TEXT = re.compile(r'(?i)\b(password|passwd|secret|token|api[-_]?key|authorization|cookie)\b(\s*[=:]\s*)("[^"]*"|\S+)')
 URL_CREDENTIALS = re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@')
+ACCEPTANCE_TIMEOUT_MIN = 60
+ACCEPTANCE_TIMEOUT_MAX = 43200
+ACCEPTANCE_RESULTS = frozenset({'passed', 'failed', 'error'})
+ATTEMPT_STATUSES = ACCEPTANCE_RESULTS | {'running', 'interrupted'}
+ACCEPT_KEYS = frozenset({'schema_version', 'operation', 'success', 'plan_slug', 'task_id', 'worktree', 'runtime_id',
+                         'status', 'summary', 'failures', 'report', 'details'})
+SUMMARY_KEYS = ('passed', 'failed', 'flaky', 'skipped')
+EXECUTE_ATTEMPT_CAP = 2
+JOURNAL_FILE = 'acceptance.json'
+JOURNAL_KEYS = frozenset({'schema_version', 'plan_slug', 'preview_head', 'attempts', 'updated_at'})
+ATTEMPT_KEYS = frozenset({'n', 'head', 'started_at', 'ended_at', 'status', 'summary', 'failures', 'report', 'error'})
+MAX_PATH = 4096
 
 
 # ----------------------------------------------------------------- pure values
@@ -63,6 +77,7 @@ class Protocol:
     adapter: str
     start_options: tuple[StartOption, ...] = ()
     pairing: str | None = None
+    acceptance_timeout: int | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +111,53 @@ class Response:
     plan_slug: str
     task_id: str
     worktree: str
+
+
+@dataclass(frozen=True)
+class Failure:
+    title: str
+    location: str | None
+
+
+@dataclass(frozen=True)
+class AcceptanceResponse:
+    status: str
+    success: bool
+    summary: dict[str, int]
+    failures: tuple[Failure, ...]
+    report: str | None
+    details: dict[str, object]
+
+
+@dataclass(frozen=True)
+class AcceptanceAttempt:
+    n: int
+    head: str
+    started_at: str
+    status: str = 'running'
+    ended_at: str | None = None
+    summary: dict[str, int] | None = None
+    failures: tuple[Failure, ...] = ()
+    report: str | None = None
+    error: str | None = None
+
+    def to_json(self) -> dict[str, object]:
+        data = asdict(self)
+        data['failures'] = [asdict(f) for f in self.failures]
+        return data
+
+
+@dataclass(frozen=True)
+class AcceptanceJournal:
+    schema_version: int
+    plan_slug: str
+    preview_head: str | None = None
+    attempts: tuple[AcceptanceAttempt, ...] = ()
+    updated_at: str = ''
+
+    def to_json(self) -> dict[str, object]:
+        return {'schema_version': self.schema_version, 'plan_slug': self.plan_slug, 'preview_head': self.preview_head,
+                'attempts': [a.to_json() for a in self.attempts], 'updated_at': self.updated_at}
 
 
 @dataclass(frozen=True)
@@ -208,7 +270,15 @@ def parse_protocol(data: object) -> Protocol:
         if not isinstance(pairing, dict) or set(pairing) != {'group'} or not isinstance(pairing['group'], str) or not SLUG_RE.fullmatch(pairing['group']):
             raise StateError('pairing must be {"group": "<kebab-case>"}')
         pairing = pairing['group']
-    return Protocol(SCHEMA_VERSION, adapter, tuple(options), pairing)
+    acceptance = data.get('acceptance')
+    timeout: int | None = None
+    if acceptance is not None:
+        if not isinstance(acceptance, dict) or set(acceptance) != {'timeout_seconds'}:
+            raise StateError('acceptance must be {"timeout_seconds": <integer>}')
+        timeout = acceptance['timeout_seconds']
+        if not _strict_int(timeout) or not ACCEPTANCE_TIMEOUT_MIN <= timeout <= ACCEPTANCE_TIMEOUT_MAX:
+            raise StateError(f'acceptance timeout_seconds must be an integer from {ACCEPTANCE_TIMEOUT_MIN} to {ACCEPTANCE_TIMEOUT_MAX}')
+    return Protocol(SCHEMA_VERSION, adapter, tuple(options), pairing, timeout)
 
 
 def validate_start_arguments(protocol: Protocol, argv: list[str]) -> list[str]:
@@ -325,6 +395,196 @@ def parse_response(data: object, identity: RuntimeIdentity, operation: str) -> R
         raise StateError('adapter details must be an object')
     return Response(operation, success, str(status), readiness['ready'], bounded(str(detail), 1000), services, pairing,
                     cast(dict[str, object], redact(details)), identity.runtime_id, identity.plan_slug, identity.task_id, identity.worktree)
+
+
+def acceptance_argv(executable: Path, identity: RuntimeIdentity, state_dir: Path, attempt: int, output_dir: Path) -> list[str]:
+    """The lifecycle argv plus the attempt number and the runner-created report directory."""
+    if not _strict_int(attempt) or attempt < 1:
+        raise StateError(f'acceptance attempt must be a positive integer, not {attempt!r}')
+    if not output_dir.is_absolute():
+        raise StateError(f'acceptance output directory must be absolute: {output_dir}')
+    return lifecycle_argv(executable, identity, state_dir, '--attempt', str(attempt), '--output-dir', str(output_dir))
+
+
+def acceptance_timeout(declared: int, requested: float | None) -> float:
+    """The declared timeout bounds the adapter run; a request may only lower it."""
+    if requested is None:
+        return float(declared)
+    if isinstance(requested, bool) or not isinstance(requested, (int, float)) or not math.isfinite(requested) or requested <= 0:
+        raise StateError(f'acceptance --timeout must be a positive number of seconds, not {requested!r}')
+    return float(min(declared, requested))
+
+
+def _bounded_string(value: object, description: str, *, limit: int = 1000, allow_none: bool = False) -> str | None:
+    if value is None and allow_none:
+        return None
+    if not isinstance(value, str):
+        raise StateError(f'{description} must be a string')
+    return bounded(value, limit)
+
+
+def _summary(value: object) -> dict[str, int]:
+    if not isinstance(value, dict) or set(value) != set(SUMMARY_KEYS):
+        raise StateError(f'acceptance summary requires exactly {", ".join(SUMMARY_KEYS)}')
+    if any(not _strict_int(value[k]) or value[k] < 0 for k in SUMMARY_KEYS):
+        raise StateError('acceptance summary counts must be non-negative integers')
+    return {k: value[k] for k in SUMMARY_KEYS}
+
+
+def _failures(value: object) -> tuple[Failure, ...]:
+    if not isinstance(value, list) or len(value) > MAX_ITEMS:
+        raise StateError(f'acceptance failures must be a list of at most {MAX_ITEMS} items')
+    failures: list[Failure] = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {'title', 'location'}:
+            raise StateError('each acceptance failure requires exactly title and location')
+        title = _bounded_string(item['title'], 'acceptance failure title')
+        if not title:
+            raise StateError('acceptance failure title must not be empty')
+        failures.append(Failure(title, _bounded_string(item['location'], 'acceptance failure location', allow_none=True)))
+    return tuple(failures)
+
+
+def report_path_error(raw: object, output_dir: Path) -> str | None:
+    """Lexical check: an absolute path strictly inside the attempt's output directory."""
+    if not isinstance(raw, str) or not raw or '\x00' in raw or len(raw) > MAX_PATH or not os.path.isabs(raw):
+        return 'acceptance report path must be an absolute path'
+    normal = Path(os.path.normpath(raw))
+    root = Path(os.path.normpath(output_dir))
+    if normal == root or not is_within(root, normal):
+        return f'acceptance report path must be inside the output directory {root}'
+    return None
+
+
+def parse_acceptance_response(data: object, identity: RuntimeIdentity, output_dir: Path) -> AcceptanceResponse:
+    """Validate an accept envelope against the runtime identity and the attempt's output directory."""
+    if not isinstance(data, dict):
+        raise StateError('accept response must be a JSON object')
+    version = data.get('schema_version')
+    if not _strict_int(version) or version != SCHEMA_VERSION:
+        raise StateError(f'incompatible accept response schema_version {version!r}; require {SCHEMA_VERSION}')
+    unknown = sorted(set(data) - ACCEPT_KEYS)
+    if unknown:
+        raise StateError(f'unknown accept response fields (use details): {", ".join(unknown)}')
+    missing = sorted(ACCEPT_KEYS - set(data))
+    if missing:
+        raise StateError(f'accept response is missing required fields: {", ".join(missing)}')
+    if data['operation'] != ACCEPT:
+        raise StateError(f'adapter answered operation {data["operation"]!r}, expected {ACCEPT!r}')
+    expected = {'plan_slug': identity.plan_slug, 'task_id': identity.task_id, 'worktree': identity.worktree, 'runtime_id': identity.runtime_id}
+    for key, value in expected.items():
+        if data[key] != value:
+            raise StateError(f'accept response {key} does not match this runtime (foreign task/worktree identity)')
+    success, status = data['success'], data['status']
+    if not isinstance(success, bool) or status not in ACCEPTANCE_RESULTS:
+        raise StateError(f'accept response requires boolean success and status {", ".join(sorted(ACCEPTANCE_RESULTS))}')
+    if success != (status == 'passed'):
+        raise StateError(f'accept response success {success} contradicts status {status}')
+    summary, failures = _summary(data['summary']), _failures(data['failures'])
+    report = data['report']
+    path: str | None = None
+    if report is None and status == 'error':
+        path = None
+    elif not isinstance(report, dict) or set(report) != {'path'}:
+        raise StateError('accept response report must be {"path": <absolute path>} (null only for status error)')
+    else:
+        error = report_path_error(report['path'], output_dir)
+        if error:
+            raise StateError(error)
+        path = os.path.normpath(report['path'])
+    details = data['details']
+    if not isinstance(details, dict):
+        raise StateError('accept response details must be an object')
+    return AcceptanceResponse(str(status), success, summary, failures, path, cast(dict[str, object], redact(details)))
+
+
+def acceptance_result(response: AcceptanceResponse, exit_code: int) -> tuple[str, str | None]:
+    """passed/failed require exit 0; any other exit, or a reported error, is an error."""
+    if response.status == 'error':
+        detail = response.details.get('error') or response.details.get('message') or 'no detail'
+        return 'error', bounded(f'adapter reported an acceptance error (exit {exit_code}): {detail}', 1000)
+    if exit_code != 0:
+        return 'error', f'accept exited {exit_code} but reported {response.status}'
+    return response.status, None
+
+
+def _attempt(item: object) -> AcceptanceAttempt:
+    if not isinstance(item, dict) or set(item) != ATTEMPT_KEYS:
+        raise StateError(f'acceptance attempt requires exactly {", ".join(sorted(ATTEMPT_KEYS))}')
+    n, status = item['n'], item['status']
+    if not _strict_int(n) or n < 1 or status not in ATTEMPT_STATUSES:
+        raise StateError('acceptance attempt requires a positive n and a known status')
+    for key in ('head', 'started_at'):
+        if not isinstance(item[key], str) or not item[key]:
+            raise StateError(f'acceptance attempt {key} must be a non-empty string')
+    for key in ('ended_at', 'report', 'error'):
+        if item[key] is not None and not isinstance(item[key], str):
+            raise StateError(f'acceptance attempt {key} must be a string or null')
+    if (status == 'running') != (item['ended_at'] is None):
+        raise StateError('only a running acceptance attempt lacks ended_at')
+    summary = None if item['summary'] is None else _summary(item['summary'])
+    return AcceptanceAttempt(n, item['head'], item['started_at'], str(status), item['ended_at'], summary,
+                             _failures(item['failures']), item['report'], item['error'])
+
+
+def check_acceptance_journal(data: object, plan_slug: str) -> AcceptanceJournal:
+    """Parse the acceptance journal; refuse anything malformed or belonging to another runtime."""
+    if not isinstance(data, dict) or set(data) != JOURNAL_KEYS:
+        raise StateError(f'corrupt acceptance journal: requires exactly {", ".join(sorted(JOURNAL_KEYS))}; preserved for review')
+    if not _strict_int(data['schema_version']) or data['schema_version'] != SCHEMA_VERSION:
+        raise StateError(f'incompatible acceptance journal schema_version {data["schema_version"]!r}')
+    if data['plan_slug'] != plan_slug:
+        raise StateError(f'acceptance journal belongs to {data["plan_slug"]!r}, not {plan_slug!r}; preserved for review')
+    if data['preview_head'] is not None and (not isinstance(data['preview_head'], str) or not data['preview_head']):
+        raise StateError('acceptance journal preview_head must be a non-empty string or null')
+    if not isinstance(data['updated_at'], str) or not isinstance(data['attempts'], list):
+        raise StateError('corrupt acceptance journal attempts or updated_at; preserved for review')
+    attempts = tuple(_attempt(item) for item in data['attempts'])
+    completed = 0
+    for index, attempt in enumerate(attempts):
+        # Interrupted attempts do not count, so every attempt is numbered after the completed ones before it.
+        if attempt.n != completed + 1:
+            raise StateError(f'acceptance journal attempt {attempt.n} is out of sequence (expected {completed + 1}); preserved for review')
+        if attempt.status == 'running' and index != len(attempts) - 1:
+            raise StateError('acceptance journal has a running attempt before the last one; preserved for review')
+        completed += attempt.status in ACCEPTANCE_RESULTS
+    return AcceptanceJournal(SCHEMA_VERSION, plan_slug, data['preview_head'], attempts, data['updated_at'])
+
+
+def recover_interrupted(journal: AcceptanceJournal, ended_at: str) -> tuple[AcceptanceJournal, tuple[int, ...]]:
+    """Called with the acceptance lock held: a still-running attempt lost its runner."""
+    recovered: list[int] = []
+    attempts: list[AcceptanceAttempt] = []
+    for attempt in journal.attempts:
+        if attempt.status == 'running':
+            recovered.append(attempt.n)
+            attempt = replace(attempt, status='interrupted', ended_at=ended_at,
+                              error=attempt.error or 'runner stopped before the attempt finished; the attempt does not count')
+        attempts.append(attempt)
+    return replace(journal, attempts=tuple(attempts)), tuple(recovered)
+
+
+def completed_attempts(journal: AcceptanceJournal) -> tuple[AcceptanceAttempt, ...]:
+    return tuple(a for a in journal.attempts if a.status in ACCEPTANCE_RESULTS)
+
+
+def next_attempt(journal: AcceptanceJournal, *, capped: bool, rerun: bool, cap: int = EXECUTE_ATTEMPT_CAP) -> tuple[int | None, str | None]:
+    """Interrupted attempts do not count; a capped run refuses beyond cap completed attempts without --rerun."""
+    running = [a.n for a in journal.attempts if a.status == 'running']
+    if running:
+        return None, f'acceptance attempt {running[0]} is still running; recover it first'
+    completed = completed_attempts(journal)
+    if capped and len(completed) >= cap and not rerun:
+        return None, (f'acceptance already has {len(completed)} completed attempts (limit {cap} per execution); '
+                      'another attempt requires --rerun, which only an explicit user request authorizes')
+    return max((a.n for a in completed), default=0) + 1, None
+
+
+def needs_restart(head: str, preview_head: str | None) -> bool:
+    """Restart whenever the commit under test differs from the one the preview was last (re)started at."""
+    if not head:
+        raise StateError('cannot decide preview freshness without a HEAD commit')
+    return preview_head is None or preview_head != head
 
 
 def readiness_error(protocol: Protocol, response: Response) -> str | None:
@@ -450,11 +710,12 @@ def read_json_file(path: Path, description: str) -> object:
 
 
 def adapter_executable(task_root: Path, operation: str) -> Path:
-    if operation not in LIFECYCLE:
+    if operation not in (*LIFECYCLE, ACCEPT):
         raise StateError(f'unknown lifecycle operation: {operation}')
     tool = safe_child(task_root, TOOLS_DIR, operation)
     if not tool.is_file() or not os.access(tool, os.X_OK):
-        raise StateError(f'missing required lifecycle tool: {TOOLS_DIR}/{operation} must be an executable file in {task_root}')
+        kind = 'acceptance' if operation == ACCEPT else 'lifecycle'
+        raise StateError(f'missing required {kind} tool: {TOOLS_DIR}/{operation} must be an executable file in {task_root}')
     return tool
 
 
@@ -466,6 +727,8 @@ def load_protocol(task_root: Path) -> Protocol:
     protocol = parse_protocol(read_json_file(path, 'preview protocol'))
     for operation in LIFECYCLE:
         adapter_executable(task_root, operation)
+    if protocol.acceptance_timeout is not None:
+        adapter_executable(task_root, ACCEPT)
     return protocol
 
 
@@ -476,6 +739,18 @@ class RuntimePaths:
     record: Path
     lock: Path
     state_dir: Path
+
+    @property
+    def journal(self) -> Path:
+        return self.directory / JOURNAL_FILE
+
+    @property
+    def acceptance_lock(self) -> Path:
+        return self.directory / 'acceptance.lock'
+
+    @property
+    def acceptance_dir(self) -> Path:
+        return self.directory / 'acceptance'
 
 
 def runtime_paths(base: Path, plan_slug: str, *, faur: bool) -> RuntimePaths:

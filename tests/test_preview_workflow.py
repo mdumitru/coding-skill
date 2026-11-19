@@ -1,11 +1,15 @@
 """Fake-adapter integration tests for preview orchestration from recorded plan identity."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +29,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 
@@ -38,6 +43,9 @@ def main(operation: str) -> None:
         parser.add_argument('--follow', action='store_true')
     if operation == 'stop':
         parser.add_argument('--teardown', action='store_true')
+    if operation == 'accept':
+        parser.add_argument('--attempt', type=int, required=True)
+        parser.add_argument('--output-dir', required=True)
     parser.add_argument('rest', nargs='*')
     args = parser.parse_args()
     state = Path(args.state_dir)
@@ -93,9 +101,34 @@ def main(operation: str) -> None:
         for name in ('running', 'data'):
             (state / name).unlink(missing_ok=True)
         launch()
+    if operation == 'accept':
+        # FAKE_PREVIEW_ACCEPT: pass | fail | error | hang | crash | lie (passed with exit 1) | escape (report outside)
+        mode = os.environ.get('FAKE_PREVIEW_ACCEPT', 'pass')
+        out = Path(args.output_dir)
+        (state / 'accept-started').write_text(str(os.getpid()))
+        sys.stderr.write(f'attempt {args.attempt} token=hunter2\n')
+        if mode == 'hang':
+            time.sleep(600)
+        if mode == 'crash':
+            sys.stderr.write('suite runner died\n')
+            sys.stderr.flush()
+            os._exit(3)
+        report = out / 'report.json'
+        report.write_text(json.dumps({'mode': mode, 'running': (state / 'running').exists()}))
+        status = {'fail': 'failed', 'error': 'error'}.get(mode, 'passed')
+        failures = [{'title': 'checkout total password=hunter2', 'location': 'specs/checkout:12'}] if status == 'failed' else []
+        envelope = {'schema_version': 1, 'operation': 'accept', 'success': status == 'passed', 'plan_slug': args.plan_slug,
+                    'task_id': args.task_id, 'worktree': str(Path.cwd().resolve()), 'runtime_id': os.environ['WORKTREE_RUNTIME_ID'],
+                    'status': status, 'summary': {'passed': 4, 'failed': len(failures), 'flaky': 0, 'skipped': 1},
+                    'failures': failures, 'report': {'path': '/tmp/elsewhere.json' if mode == 'escape' else str(report)},
+                    'details': {'attempt': args.attempt, 'source': Path('app.txt').read_text() if Path('app.txt').exists() else None,
+                                'api_token': 'secret', 'error': 'browser pool unavailable' if status == 'error' else None}}
+        print(json.dumps(envelope))
+        sys.exit(1 if mode == 'lie' else 2 if status == 'error' else 0)
 '''
 
 PROTOCOL = {'schema_version': 1, 'adapter': 'fake', 'start_arguments': [{'name': '--seed', 'value': True}]}
+ACCEPT_PROTOCOL = {**PROTOCOL, 'acceptance': {'timeout_seconds': 60}}
 
 
 def install_tools(root: Path, protocol: dict[str, object] | None = None) -> None:
@@ -103,7 +136,7 @@ def install_tools(root: Path, protocol: dict[str, object] | None = None) -> None
     tools.mkdir(exist_ok=True)
     (tools / 'fake_adapter.py').write_text(FAKE_ADAPTER)
     (tools / pp.PROTOCOL_FILE).write_text(json.dumps(protocol or PROTOCOL))
-    for operation in pp.LIFECYCLE:
+    for operation in (*pp.LIFECYCLE, pp.ACCEPT):
         tool = tools / operation
         tool.write_text(f'#!{sys.executable}\nimport os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nimport fake_adapter\nfake_adapter.main({operation!r})\n')
         tool.chmod(0o755)
@@ -115,13 +148,13 @@ def calls(state_dir: Path, operation: str | None = None) -> list[dict[str, objec
     return [e for e in entries if operation is None or e['operation'] == operation]
 
 
-def plain_repository(root: Path, *, count: int = 1) -> Path:
+def plain_repository(root: Path, *, count: int = 1, protocol: dict[str, object] | None = None) -> Path:
     repo = RepositoryFixture(root).plain()
     run_git('config', 'user.name', 'Preview Tests', cwd=repo)
     run_git('config', 'user.email', 'test@example.invalid', cwd=repo)
     (repo / '.gitignore').write_text('_plans/\n__pycache__/\n')
     (repo / 'app.txt').write_text('committed\n')
-    install_tools(repo)
+    install_tools(repo, protocol)
     run_git('add', '.', cwd=repo)
     run_git('commit', '-qm', 'create fixture', cwd=repo)
     (repo / '_plans').mkdir()
@@ -133,7 +166,7 @@ class PreviewTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve()
-        self.environment = patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state'), 'FAKE_PREVIEW_MODE': ''})
+        self.environment = patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state'), 'FAKE_PREVIEW_MODE': '', 'FAKE_PREVIEW_ACCEPT': 'pass'})
         self.environment.start()
 
     def tearDown(self) -> None:
@@ -142,6 +175,9 @@ class PreviewTestCase(unittest.TestCase):
 
     def mode(self, value: str) -> None:
         os.environ['FAKE_PREVIEW_MODE'] = value
+
+    def accept_mode(self, value: str) -> None:
+        os.environ['FAKE_PREVIEW_ACCEPT'] = value
 
 
 class PureRuleTests(unittest.TestCase):
@@ -388,6 +424,200 @@ class PlainPreviewTests(PreviewTestCase):
         self.assertIn('does not accept start options', bad.stderr)
         status = subprocess.run([*script, 'status', 'example'], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(json.loads(status.stdout)['status'], 'running')
+
+
+class AcceptanceTests(PreviewTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = plain_repository(self.root, protocol=ACCEPT_PROTOCOL)
+        self.runs = self.repo / '.worktree-runs/example'
+        self.state_dir = self.runs / 'state'
+
+    def execute(self, start_args: list[str] | None = None) -> None:
+        """A completed, auditable execution whose combined run: intent is still pending."""
+        from completion import complete
+        with working_directory(self.repo):
+            if start_args is not None:
+                preview.record_intent('example', start_args)
+            workflow.start('example', runner=['unused'])
+            workflow.begin('example')
+            (self.repo / 'change.txt').write_text('task\n')
+            complete('example')
+
+    def journal(self) -> dict[str, object]:
+        return json.loads((self.runs / 'acceptance.json').read_text())
+
+    def accept(self, *execute: str, name: str | None = 'example', **kwargs: object) -> tuple[dict[str, object], int]:
+        with working_directory(self.repo):
+            return preview.accept(None if execute else name, list(execute), **kwargs)  # type: ignore[arg-type]
+
+    def test_not_declared_starts_nothing(self) -> None:
+        for protocol in (PROTOCOL, None):
+            with self.subTest(protocol=protocol):
+                if protocol is None:
+                    (self.repo / pp.TOOLS_DIR / pp.PROTOCOL_FILE).unlink()
+                else:
+                    (self.repo / pp.TOOLS_DIR / pp.PROTOCOL_FILE).write_text(json.dumps(protocol))
+                with working_directory(self.repo):
+                    result, code = preview.accept(None, [])
+                self.assertEqual((result['acceptance'], code, result['attempt']), ('not-declared', 0, None))
+                self.assertEqual(calls(self.state_dir), [])
+                self.assertFalse((self.runs / 'acceptance.json').exists())
+
+    def test_execute_mode_outcomes_cap_and_intent_discharge(self) -> None:
+        self.execute(['--seed', 'x'])
+        self.accept_mode('fail')
+        failed, code = self.accept('example')
+        self.assertEqual((failed['acceptance'], code, failed['attempt'], failed['preview_restarted']), ('failed', 1, 1, True))
+        self.assertEqual(failed['failures'], [{'title': 'checkout total password=<redacted>', 'location': 'specs/checkout:12'}])
+        self.assertEqual(failed['summary'], {'passed': 4, 'failed': 1, 'flaky': 0, 'skipped': 1})
+        self.assertEqual(failed['details']['start_args'], ['--seed', 'x'])
+        self.assertEqual(failed['services'], [{'name': 'web', 'url': 'http://example.localhost:8080/', 'port': 8080}])
+        self.assertEqual(failed['adapter_details']['api_token'], '<redacted>')
+        self.assertNotIn('intent', failed)
+        output = Path(failed['output_dir'])
+        self.assertEqual(output, self.runs / 'acceptance/attempt-1')
+        self.assertEqual(failed['report'], str(output / 'report.json'))
+        self.assertEqual(json.loads((output / 'report.json').read_text()), {'mode': 'fail', 'running': True})
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.runs / 'acceptance.json').stat().st_mode), 0o600)
+        self.assertIn('attempt 1', (output / preview.STDERR_LOG).read_text())
+        self.assertEqual(stat.S_IMODE((output / preview.STDERR_LOG).stat().st_mode), 0o600)
+        argv = calls(self.state_dir, 'accept')[0]['argv']
+        self.assertEqual(argv[-5:], ['--json', '--attempt', '1', '--output-dir', str(output)])
+        self.assertEqual(json.loads((self.repo / '_plans/.state/example.run.json').read_text())['phase'], 'pending')
+        self.accept_mode('error')
+        errored, code = self.accept('example')
+        self.assertEqual((errored['acceptance'], code, errored['attempt'], errored['preview_restarted']), ('error', 2, 2, False))
+        self.assertIn('browser pool unavailable', errored['error'])
+        self.assertEqual((len(calls(self.state_dir, 'start')), len(calls(self.state_dir, 'stop'))), (1, 0))
+        self.accept_mode('pass')
+        with self.assertRaisesRegex(StateError, 'only an explicit user request'):
+            self.accept('example')
+        self.assertEqual(len(calls(self.state_dir, 'accept')), 2)
+        passed, code = self.accept('example', rerun=True)
+        self.assertEqual((passed['acceptance'], code, passed['attempt'], passed['intent']), ('passed', 0, 3, 'discharged'))
+        self.assertEqual(json.loads((self.repo / '_plans/.state/example.run.json').read_text())['phase'], 'discharged')
+        self.assertEqual([(a['n'], a['status']) for a in self.journal()['attempts']], [(1, 'failed'), (2, 'error'), (3, 'passed')])
+        standalone, code = self.accept()
+        self.assertEqual((standalone['attempt'], code), (4, 0))
+        with working_directory(self.repo):
+            from completion import audit
+            audit('example')
+        self.assertEqual(workflow.git_output(self.repo, 'status', '--porcelain'), '')
+
+    def test_moved_head_restarts_preview_and_dirty_tree_is_noted(self) -> None:
+        self.execute()
+        first, _ = self.accept()
+        self.assertTrue(first['preview_restarted'])
+        self.assertIsNone(first['note'])
+        again, _ = self.accept()
+        self.assertFalse(again['preview_restarted'])
+        self.assertEqual(len(calls(self.state_dir, 'start')), 1)
+        (self.repo / 'app.txt').write_text('fixed\n')
+        run_git('commit', '-qam', 'fix app', cwd=self.repo)
+        (self.state_dir / 'data').write_text('kept data')
+        moved, _ = self.accept()
+        self.assertTrue(moved['preview_restarted'])
+        self.assertEqual(moved['adapter_details']['source'], 'fixed\n')
+        self.assertEqual(moved['details']['data'], 'kept data')
+        self.assertEqual([c['operation'] for c in calls(self.state_dir) if c['operation'] in {'start', 'stop'}], ['start', 'stop', 'start'])
+        self.assertNotIn('--teardown', calls(self.state_dir, 'stop')[0]['argv'])
+        self.assertEqual(self.journal()['preview_head'], workflow.git_output(self.repo, 'rev-parse', 'HEAD'))
+        with working_directory(self.repo):
+            preview.stop_runtime(preview.resolve_target('example'), teardown=False, timeout=30)
+        stopped, _ = self.accept()
+        self.assertFalse(stopped['preview_restarted'])
+        self.assertEqual(stopped['status'], 'running')
+        (self.repo / 'app.txt').write_text('dirty\n')
+        dirty, _ = self.accept()
+        self.assertIn('uncommitted changes', dirty['note'])
+        self.assertEqual(dirty['adapter_details']['source'], 'dirty\n')
+
+    def test_error_outcomes_are_journaled(self) -> None:
+        self.execute()
+        for mode, message in (('crash', 'without a valid envelope'), ('lie', 'exited 1 but reported passed'), ('escape', 'inside the output directory')):
+            with self.subTest(mode=mode):
+                self.accept_mode(mode)
+                result, code = self.accept()
+                self.assertEqual((result['acceptance'], code), ('error', 2))
+                self.assertIn(message, result['error'])
+                self.assertNotIn('hunter2', json.dumps(result))
+        self.assertIn('suite runner died', self.journal()['attempts'][0]['error'])
+        self.assertEqual([a['status'] for a in self.journal()['attempts']], ['error'] * 3)
+
+    def test_hang_times_out_and_kills_the_adapter(self) -> None:
+        self.execute()
+        self.accept_mode('hang')
+        started = time.monotonic()
+        result, code = self.accept(timeout=1)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual((result['acceptance'], code, result['timeout_seconds']), ('error', 2, 1.0))
+        self.assertIn('timed out after 1s', result['error'])
+        pid = int((self.state_dir / 'accept-started').read_text())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertEqual(self.journal()['attempts'][0]['status'], 'error')
+        with self.assertRaisesRegex(StateError, 'positive'):
+            self.accept(timeout=0)
+
+    def test_runner_death_mid_run_is_recovered_as_interrupted(self) -> None:
+        self.execute()
+        script = [sys.executable, str(SCRIPTS / 'preview.py'), 'accept', 'example', '--timeout', '30']
+        env = {**os.environ, 'PYTHONPATH': '', 'FAKE_PREVIEW_ACCEPT': 'hang'}
+        runner = subprocess.Popen(script, cwd=self.repo, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        marker = self.state_dir / 'accept-started'
+        deadline = time.monotonic() + 20
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), 'fake accept never started')
+        runner.kill()
+        runner.wait()
+        os.kill(int(marker.read_text()), signal.SIGKILL)
+        self.assertEqual(self.journal()['attempts'][0]['status'], 'running')
+        self.assertTrue((self.runs / 'acceptance.lock').exists())
+        result, code = self.accept()
+        self.assertEqual((result['acceptance'], code, result['attempt']), ('passed', 0, 1))
+        self.assertIn('recovered interrupted attempt 1', result['note'])
+        self.assertIn('attempt-1.interrupted-1', result['note'])
+        self.assertTrue((self.runs / 'acceptance/attempt-1.interrupted-1' / preview.STDERR_LOG).exists())
+        self.assertEqual([(a['n'], a['status']) for a in self.journal()['attempts']], [(1, 'interrupted'), (1, 'passed')])
+        with working_directory(self.repo):
+            result, code = preview.accept(None, ['example'])
+        self.assertEqual((result['attempt'], code), (2, 0))
+
+    def test_held_lock_and_corrupt_journal_are_refused(self) -> None:
+        self.execute()
+        self.accept()
+        with (self.runs / 'acceptance.lock').open('a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(StateError, 'in progress'):
+                self.accept()
+        journal = self.runs / 'acceptance.json'
+        journal.write_text('{"corrupt": true}')
+        with self.assertRaisesRegex(StateError, 'corrupt acceptance journal'):
+            self.accept()
+        self.assertEqual(journal.read_text(), '{"corrupt": true}')
+        journal.unlink()
+        journal.symlink_to(self.root / 'elsewhere.json')
+        with self.assertRaisesRegex(StateError, 'symlinked acceptance journal'):
+            self.accept()
+        self.assertEqual(len(calls(self.state_dir, 'accept')), 1)
+
+    def test_cli_exit_codes(self) -> None:
+        self.execute()
+        script = [sys.executable, str(SCRIPTS / 'preview.py'), 'accept']
+        env = {**os.environ, 'PYTHONPATH': ''}
+        for mode, code, outcome in (('fail', 1, 'failed'), ('error', 2, 'error'), ('pass', 0, 'passed')):
+            with self.subTest(mode=mode):
+                done = subprocess.run([*script, '--execute-slug', 'example', '--rerun'], cwd=self.repo, env={**env, 'FAKE_PREVIEW_ACCEPT': mode}, capture_output=True, text=True)
+                self.assertEqual(done.returncode, code, done.stderr)
+                self.assertEqual(json.loads(done.stdout)['acceptance'], outcome)
+        refused = subprocess.run([*script, '--execute-slug', 'example'], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual((refused.returncode, refused.stdout), (2, ''))
+        self.assertIn('--rerun', refused.stderr)
+        bad = subprocess.run([*script, 'example', '--', '--seed', 'x'], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
 
 
 class FaurPreviewTests(PreviewTestCase):
