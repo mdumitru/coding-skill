@@ -605,6 +605,22 @@ def added_tasks(previous: Plan, proposed: Plan, state: Execution) -> set[str]:
     return {t.id for t in added}
 
 
+def appended_groups(previous: Plan, proposed: Plan, added: set[str]) -> list[str]:
+    """Return new trailing group IDs; existing groups keep IDs, order, and membership apart from added children."""
+    count = len(previous.groups)
+    existing, appended = proposed.groups[:count], proposed.groups[count:]
+    if [(g.id, [i for i in g.task_ids if i not in added]) for g in existing] != [(g.id, g.task_ids) for g in previous.groups]:
+        raise StateError('revision must preserve group IDs, order, and membership; '
+                         'it may only add children or append groups after the last group')
+    if appended and not previous.groups:
+        raise StateError('a plan without groups takes trailing tasks, not groups')
+    known = {t.id for t in previous.tasks} | {g.id for g in previous.groups}
+    for group in appended:
+        if group.id in known or group.completed or not group.task_ids or not set(group.task_ids) <= added:
+            raise StateError(f'appended group {group.id} must have a new ID, stay pending, and contain only new pending children')
+    return [g.id for g in appended]
+
+
 def message_only(previous: Plan, proposed: Plan, group_id: str) -> bool:
     """True when a squash plan changes only the released group's Commit/Body."""
     old_group, new_group = previous.group(group_id), proposed.group(group_id)
@@ -649,8 +665,7 @@ def revise(slug: str, content_path: Path | None) -> Execution:
             if proposed.squash != previous.squash:
                 raise StateError('revision cannot switch between squash groups and per-child commits')
             added = added_tasks(previous, proposed, state)
-            if [(g.id, [i for i in g.task_ids if i not in added]) for g in proposed.groups] != [(g.id, g.task_ids) for g in previous.groups]:
-                raise StateError('revision must preserve group IDs, order, and membership; it may only add children')
+            appended_groups(previous, proposed, added)
             active_group = state.active_group
             reopened = active_group is not None and active_group.phase == 'released' and any(
                 t.id in added and t.group_id == active_group.group_id for t in proposed.tasks)

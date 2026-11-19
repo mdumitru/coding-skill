@@ -52,7 +52,11 @@ Do not install agents, hooks, or live skills to obtain a missing capability.
    Commit) and retry. Worker prose/process exit alone is insufficient.
 8. Call group-next again to confirm the checkpoint and select the next group.
    Spawn a distinct fresh worker. After every group, perform final validate/audit/
-   report from `execute-workflow.md`; only then discharge any combined preview.
+   report from `execute-workflow.md`, then its acceptance step; only then
+   discharge any combined preview.
+9. The coordinator, never a worker, runs `preview.py accept` and triages its
+   failures. A fix-up round appends the trailing `acceptance-fixup` group
+   through `revise` and executes it like any other group, with a fresh worker.
 
 Keep coordinator messages focused on checkpoints, material decisions, and blockers.
 Do not stream detailed investigation, diffs, or test output into the parent.
@@ -63,7 +67,7 @@ Read this reference and `execute-workflow.md` using the supplied absolute skill
 paths, and apply the explicitly supplied baseline and repository rules. Work only
 in the canonical recorded identity. Do not call start/add for a new execution,
 stage/commit manually, check boxes, edit execution JSON, push, PR, finish, remove
-worktrees, install into live harnesses, run previews, or spawn nested workers.
+worktrees, install into live harnesses, run previews or `accept`, or spawn nested workers.
 
 For each remaining assigned child, in order:
 
@@ -144,13 +148,16 @@ Read <absolute-skill-dir>/execute-workflow.md and group-execution.md.
 Resume the existing journal/identity; do not create another worktree.
 Last verified checkpoint: <group-id>. Next group: <next-group-id>.
 Shared decisions and evidence: <canonical-plan-path> and <journal-path>.
-Combined preview intent (if any) remains pending until the final audit.
+Acceptance pending / attempt <N> (after the final audit).
+Combined preview intent (if any) remains pending until acceptance ends.
 ```
 
 Do not call /clear or /compact, inject terminal keystrokes, spawn a headless
 Claude process loop, or keep executing the remaining groups silently. Manual
 continuation is a context boundary, not full-plan completion. When no groups
-remain, finish the normal final audit/report and any authorized combined preview.
+remain, finish the normal final audit/report, the acceptance step, and any
+authorized combined preview. A continuation always carries the acceptance
+state, `acceptance pending / attempt N`, where N is the next attempt to run.
 
 ## Optional real-Claude smoke procedure
 

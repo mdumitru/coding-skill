@@ -28,6 +28,9 @@ identity. Persist decisions in the plan and verify group checkpoints before
 advancing. Without fresh-worker support, checkpoint one group and return
 fresh-session continuation instructions. These context boundaries do not clear
 the parent conversation; detailed coordination stays in `task-workflow`.
+`execute:` ends with the repository's acceptance step when it declares one,
+with at most one fix-up round; a failing result is reported prominently but
+does not block `finish`.
 
 Every other request (("do X")) works in place on the contextual branch, never in
 a new worktree or branch: the task worktree of this conversation's most recent

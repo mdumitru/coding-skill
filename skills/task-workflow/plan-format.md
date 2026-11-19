@@ -114,7 +114,8 @@ recorded state. Revision preserves identity, task IDs/order, checked state, and
 completed-task records. It may add new pending tasks after every completed or
 active task, including fix-up children of a pending, assigned, or released
 group. Adding one to the released group returns its assignment to `assigned`
-under the same token. Group IDs, order, and existing membership stay fixed.
+under the same token. Existing group IDs, order, and membership stay fixed; new
+pending groups may only be appended after the last group (see below).
 It refuses a completion transaction in progress and journals its own
 replacement. Retry `revise <slug>` without --content to finish
 an interrupted approved revision; it never adopts unrelated drift.
@@ -219,7 +220,12 @@ and retain flat behavior; revisions cannot switch between protocols, so plans
 already in progress keep their per-child commits. A grouped journal
 cannot be adopted from checked Markdown alone: retain its original checkpoint
 state. Revisions preserve group IDs/order/membership, checked state, completed
-content, child records, and group Evidence. Never implicitly regroup a flat run.
+content, child records, and group Evidence. They may append new pending groups
+after the last existing group, even once every group is checked: each needs a
+new unique ID and only new unchecked children, and keeps the plan's squash or
+per-child mode. `group-next` then returns the first appended group and `audit`
+requires its checkpoint. The acceptance fix-up round (`execute-workflow.md`)
+uses this. Never implicitly regroup a flat run.
 
 From the recorded task worktree, the coordinator calls:
 

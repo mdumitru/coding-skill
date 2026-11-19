@@ -16,6 +16,8 @@ Read the matching mode reference completely before acting:
 - For `execute:`, read `execute-workflow.md`; grouped plans also require
   `group-execution.md`. This skill explicitly requests one fresh sequential
   worker per group when supported, using the recorded execution worktree.
+  `execute:` ends with the repository's automatic acceptance step when it
+  declares one (see `execute-workflow.md` and `run-workflow.md`).
 - For `run:`, alone or combined with `execute:`, read `run-workflow.md` (and
   `execute-workflow.md` for a combined request).
 

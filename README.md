@@ -245,6 +245,15 @@ the execution is audited first and at most two attempts complete unless
 `--rerun` is given on explicit request. `passed` and `not-declared` exit 0,
 `failed` exits 1, and `error` exits 2.
 
+Every `execute:` runs `accept --execute-slug` automatically after its final
+audit, in the background. A first `failed` attempt gets one fix-up round: the
+coordinator triages each failure as attributable to the plan's diff or
+unrelated, records the triage, appends a trailing `acceptance-fixup` group (or
+tasks, for flat plans) through `workflow.py revise` when something is
+attributable, executes it, and runs attempt 2. There is never a third attempt
+or a second fix-up. A final `failed` or `error` is reported prominently but
+does not block `finish`.
+
 An exact `finish` or `finish in <branch>` goes through
 `skills/worktree-workflow/scripts/finish.py`: faur context, faur dry-run,
 owned preview teardown, then the real faur finish. Dry-run never tears down;

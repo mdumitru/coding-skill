@@ -53,7 +53,7 @@ harness supports it. Pass scoped persisted context and required rules, use the
 one recorded worktree, wait for worker return, then verify and journal its group
 checkpoint before advancing. Keep investigation, diffs, and test logs in the
 worker/artifacts. Never reuse a completed group's worker for the next group.
-The coordinator owns final audit/report and preview intent. A failed or ambiguous
+The coordinator owns final audit/report, acceptance, and preview intent. A failed or ambiguous
 operation stops advancement and preserves the exact assignment and journal.
 
 If the harness cannot create a confirmed fresh native worker, follow the
@@ -99,9 +99,11 @@ an interruption; never reset state to manufacture a clean run.
 When the same request also contains `run:` (bare or naming this slug), read
 `run-workflow.md`, record the preview intent with `preview.py intent
 --execute-slug <slug>` before start, and keep it through retries. Only after
-the final audit below passes, start the preview with `preview.py run
---execute-slug <slug>` and report its URLs. A conflicting run slug or several
-execute slugs stop the request before any work.
+the final audit and acceptance below, discharge it and report the preview URLs:
+a `passed` acceptance already did; after `not-declared` or a final `failed` or
+`error` result, start the preview with `preview.py run --execute-slug <slug>`.
+A conflicting run slug or several execute slugs stop the request before any
+work.
 
 ## Final checks and report
 
@@ -115,9 +117,53 @@ python3 <task-workflow-dir>/scripts/workflow.py report <slug> --markdown
 
 Run any additional final repository checks required by the plan. Audit requires
 successful ordered evidence, intact commit ancestry, clean matching identity,
-every required group checkpoint, and no unresolved transaction. Report the canonical path, branch, and actual
-commits from recorded facts. Stop without pushing, integrating, or removing
+every required group checkpoint, and no unresolved transaction. After the
+audit passes, run the acceptance step below, then report the canonical path,
+branch, and actual commits from recorded facts. Stop without pushing, integrating, or removing
 the task. Only a later exact `finish` or `finish in <branch>` authorizes finish;
 a PR still requires a separate explicit request, and a PR of the unfinished
 task worktree removes it afterwards through the `worktree-workflow` skill. Do not install into live
 harnesses as part of verification.
+
+### Acceptance
+
+After every audited execution, always run, from the task worktree:
+
+```sh
+python3 <task-workflow-dir>/scripts/preview.py accept --execute-slug <slug>
+```
+
+It can take hours. In Claude Code, run it as a background command and wait for
+its completion notification; never poll it, and never run it in the
+foreground, where the shell timeout would cut it off. Read `run-workflow.md`
+("Acceptance") for the protocol. Act on its `acceptance` outcome:
+
+- `not-declared`: nothing more.
+- `passed`: report the preview URLs and the report path.
+- `error`: no fix-up. Report its diagnostic prominently and leave the preview
+  up.
+- `failed` on attempt 1: run the single fix-up round below.
+
+The fix-up round:
+
+1. Triage every failure from the returned `failures` and the report files as
+   **attributable** to this plan's diff, or **unrelated** (already failing on
+   the destination branch, a flaky timing failure, or an external service).
+2. Record the triage (each failure, its verdict, and why) under
+   `### Acceptance triage` in `## Context and decisions`. When nothing is
+   attributable, record it through `workflow.py revise` and report without a
+   fix-up.
+3. Otherwise, in the same revision, append one trailing group,
+   `acceptance-fixup`: a squash group whose Commit follows the repository's
+   commit policy (in a legacy per-child plan, its children carry the Commits),
+   whose Verify reuses the plan's relevant integration checks, and with one
+   child per independent fix. A flat plan appends trailing tasks instead.
+4. Execute it as any other group (a fresh worker for grouped plans), then
+   validate, audit, and run `accept --execute-slug <slug>` again: attempt 2,
+   which restarts the preview because HEAD moved.
+5. Report attempt 2's result, whatever it is. Never start a third attempt or
+   a second fix-up round; only an explicit user request authorizes `--rerun`.
+
+A final `failed` or `error` result needs the user's attention: warn about it
+prominently with the summary, the failures, and the report path. It never
+blocks `finish`.

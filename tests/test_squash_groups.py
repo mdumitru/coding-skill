@@ -21,16 +21,19 @@ from state_io import StateError
 VERIFY = json.dumps([sys.executable, '-c', 'print(123)'])
 
 
+def group_block(group: int, *, children: int = 2, body: bool = False) -> str:
+    text = (f'- [ ] Group {group}\n  - Group: group-{group}\n  - Commit: implement group {group}\n'
+            + (f'  - Body: group {group} needs one reviewable change.\n' if body else '')
+            + f'  - Verify: {VERIFY}\n  - Done when: child results work together.\n')
+    for child in range(1, children + 1):
+        text += (f'  - [ ] Child {group}/{child}\n    - Task: child-{group}-{child}\n'
+                 '    - Paths: ["*.txt"]\n    - Done when: child acceptance holds.\n')
+    return text
+
+
 def squash_plan(*, groups: int = 2, children: int = 2, body: bool = False) -> str:
     text = '# TODO: squash fixture\n\n## Context and decisions\n\nUse plain text files.\n\n'
-    for group in range(1, groups + 1):
-        text += (f'- [ ] Group {group}\n  - Group: group-{group}\n  - Commit: implement group {group}\n'
-                 + (f'  - Body: group {group} needs one reviewable change.\n' if body else '')
-                 + f'  - Verify: {VERIFY}\n  - Done when: child results work together.\n')
-        for child in range(1, children + 1):
-            text += (f'  - [ ] Child {group}/{child}\n    - Task: child-{group}-{child}\n'
-                     '    - Paths: ["*.txt"]\n    - Done when: child acceptance holds.\n')
-    return text
+    return text + ''.join(group_block(group, children=children, body=body) for group in range(1, groups + 1))
 
 
 def child(n: int) -> str:
@@ -267,6 +270,45 @@ class SquashExecutionTests(unittest.TestCase):
             self.children('group-2', second)
             self.checkpoint('group-2', second)
             completion.audit('example')
+
+    def test_revise_appends_a_trailing_group_after_the_last(self) -> None:
+        revision = self.root / 'revision.md'
+
+        def refused(text: str, message: str) -> None:
+            revision.write_text(text)
+            with self.assertRaisesRegex((StateError, PlanFileError), message):
+                workflow.revise('example', revision)
+
+        with working_directory(self.repo):
+            token = self.assign(squash_plan())
+            self.children('group-1', token)
+            self.checkpoint('group-1', token)
+            refused(self.plan.read_text().replace('- [ ] Group 2', group_block(3, children=1) + '- [ ] Group 2'),
+                    'append groups after the last group')
+            second = self.assign(group='group-2')
+            self.children('group-2', second)
+            self.checkpoint('group-2', second)
+            completion.audit('example')
+            text = self.plan.read_text()
+            first, last = text.index('- [x] Group 1'), text.index('- [x] Group 2')
+            fixup = group_block(3, children=1)
+            refused(text[:first] + text[last:] + text[first:last] + fixup, 'stable task IDs and order')
+            refused(text.replace('Group: group-2', 'Group: renamed') + fixup, 'append groups after the last group')
+            refused(text[:last] + fixup, 'stable task IDs')
+            refused(text + fixup.replace('  - Commit: implement group 3\n', ''), 'every group or no group')
+            refused(text + fixup.replace('Group: group-3', 'Group: child-1-1'), 'duplicate')
+            self.assertEqual(workflow.load(self.plan).plan_digest, workflow.read_plan(self.plan, workflow.git_context()).digest)
+            revision.write_text(text + fixup)
+            workflow.revise('example', revision)
+            self.assertEqual(workflow.group_next('example')['group']['id'], 'group-3')
+            with self.assertRaisesRegex(StateError, 'every task complete|every group checkpoint'):
+                completion.audit('example')
+            third = self.assign(group='group-3')
+            self.children('group-3', third, count=1)
+            self.checkpoint('group-3', third)
+            self.assertEqual(self.subjects()[:3], ['implement group 3', 'implement group 2', 'implement group 1'])
+            self.assertEqual([r['group_id'] for r in completion.audit('example').group_records],
+                             ['group-1', 'group-2', 'group-3'])
 
     def test_org_repository_requires_group_body_before_begin(self) -> None:
         run_git('config', 'faur.org', 'true', cwd=self.repo)
