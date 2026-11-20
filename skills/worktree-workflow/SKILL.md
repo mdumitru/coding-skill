@@ -25,3 +25,5 @@ Follow `worktree-workflow.md` for the deterministic lifecycle. In short:
 - An explicit PR of an unfinished `execute:` task worktree replaces finish:
   after `faur pr` succeeds, `scripts/finish.py <task> --remove` tears down the
   task's previews and runs `faur worktree remove` without integrating.
+- After either succeeds, the wrapper moves the task's completed plan and
+  journal into `_plans/completed/`; relay its `plan_archive` result.

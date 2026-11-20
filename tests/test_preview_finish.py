@@ -207,6 +207,52 @@ class FinishOrderTests(FinishTestCase):
         self.assertIn('takes no --branch', conflict.stderr)
         self.assertTrue(self.task.exists())
 
+    def complete_plan(self) -> Path:
+        plan = self.workspace / '_plans/example.md'
+        plan.write_text(plan.read_text().replace('- [ ] ', '- [x] '))
+        return plan
+
+    def test_finish_archives_completed_plan_and_journal(self) -> None:
+        plan = self.complete_plan()
+        dry = self.run_finish('--dry-run')
+        self.assertEqual(json.loads(dry.stdout)['plan_archive']['result'], 'pending')
+        self.assertTrue(plan.exists())
+        result = self.run_finish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['plan_archive']['result'], 'archived')
+        completed = self.workspace / '_plans/completed'
+        self.assertFalse(plan.exists())
+        self.assertFalse((self.workspace / '_plans/.state/example.json').exists())
+        self.assertTrue((completed / 'example.md').is_file())
+        self.assertTrue((completed / '.state/example.json').is_file())
+
+    def test_remove_archives_completed_plan(self) -> None:
+        self.complete_plan()
+        result = self.run_finish('--remove')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['plan_archive']['result'], 'archived')
+        self.assertTrue((self.workspace / '_plans/completed/example.md').is_file())
+
+    def test_pending_plan_stays_in_place(self) -> None:
+        result = self.run_finish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['plan_archive'], {'plan': 'example', 'result': 'skipped', 'reason': 'plan has pending tasks or groups'})
+        self.assertTrue((self.workspace / '_plans/example.md').exists())
+        self.assertFalse((self.workspace / '_plans/completed').exists())
+
+    def test_archive_collision_blocks_before_teardown(self) -> None:
+        self.start_preview()
+        self.complete_plan()
+        (self.workspace / '_plans/completed').mkdir()
+        (self.workspace / '_plans/completed/example.md').write_text('older plan\n')
+        result = self.run_finish()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('already exists', result.stderr)
+        self.assertEqual(self.finish_calls(), [])
+        self.assertEqual(calls(self.state_dir, 'stop'), [])
+        self.assertTrue(self.task.exists())
+        self.assertEqual((self.workspace / '_plans/completed/example.md').read_text(), 'older plan\n')
+
     def test_no_preview_finishes_normally(self) -> None:
         result = self.run_finish()
         self.assertEqual(result.returncode, 0, result.stderr)

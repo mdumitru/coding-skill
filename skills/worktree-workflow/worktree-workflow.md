@@ -75,9 +75,17 @@ a companion faur CLI. The wrapper, in order:
    requires a matching stopped/absent response, then releases its hostname
    claim; one adapter call stops all of that runtime's cooperating services;
 5. runs the real `faur worktree finish`, verifies the worktree is gone, and
-   only then deletes the owned runtime records.
+   only then deletes the owned runtime records;
+6. moves the task's plan (found by its execution journal's worktree path,
+   else its `Worktree:` field) into `_plans/completed/` and its journal and run
+   intent into `_plans/completed/.state/`, when every checkbox is checked and
+   the plan is unlocked; otherwise the plan stays and `plan_archive` says why.
 
-`--dry-run` performs steps 1–3 only and never tears anything down. Tasks
+An existing `_plans/completed/` destination stops finish before step 3; rename
+or remove the older archive and rerun. A failed archive move after a
+successful finish is reported in `plan_archive` (result `failed`) and must be
+relayed; finish itself has already succeeded. `--dry-run` performs steps 1–3
+only, reports the pending `plan_archive`, and never tears anything down. Tasks
 without previews, stopped previews with retained data, and partial startups are
 handled the same way. A teardown failure exits non-zero before the real finish
 and keeps the worktree, its record (phase tearing-down, with the error), and
@@ -119,7 +127,7 @@ python3 <worktree-workflow-dir>/scripts/finish.py <task-name> --remove --dry-run
 python3 <worktree-workflow-dir>/scripts/finish.py <task-name> --remove
 ```
 
-Steps 1, 2, and 4 are unchanged; steps 3 and 5 run `faur worktree remove
+Steps 1, 2, 4, and 6 are unchanged; steps 3 and 5 run `faur worktree remove
 <task-name>` (dry-run, then real) instead of finish, and `--branch` is
 rejected. Faur refuses uncommitted or unsafe untracked files, archives the task
 record as removed, and safe-deletes the local branch: deleted when the push

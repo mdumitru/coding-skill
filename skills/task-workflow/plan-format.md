@@ -52,6 +52,12 @@ locked, have an unfinished journal transaction, or still have preview runtime
 state are skipped with a reason. Only `prune --yes` deletes the listed plans
 and their journals, re-checking each under its plan lock.
 
+Finishing a task, or removing it after its PR, moves its completed plan and
+execution journal into `_plans/completed/` (journals under
+`_plans/completed/.state/`); see the worktree-workflow skill. `prune` and plan
+commands only look at the top level of `_plans/`, so archived plans are inert
+and their slugs are free for new plans.
+
 # Startup and selection
 
 `workflow.py start <slug>` requires an executable plan. Plain repositories work

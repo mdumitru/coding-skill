@@ -3,6 +3,8 @@
 
 With --remove (a task already shipped as a PR), the faur step is
 `faur worktree remove` instead: the worktree goes away without integration.
+After the worktree is verifiably gone, the task's completed plan and its
+execution journal move into `_plans/completed/`.
 
 Self-contained by design: it reads the documented generic runtime records and
 hostname registry itself and never imports another skill. A teardown failure
@@ -33,6 +35,13 @@ PROTOCOL_FILE = 'protocol.json'
 FAUR_RUNS = '_runs'
 RECORD_FILE = 'runtime.json'
 RUNTIME_ENV = 'WORKTREE_RUNTIME_ID'
+PLANS_DIR = '_plans'
+COMPLETED_DIR = 'completed'
+STATE_DIR = '.state'
+STATE_SUFFIXES = ('.json', '.run.json')
+FENCE = re.compile(r'^\s*(```|~~~)')
+PENDING_CHECKBOX = re.compile(r'^(?:  )?- \[ \] \S')
+WORKTREE_FIELD = re.compile(r'^Worktree:\s*`?([^`\s]+)`?\s*$')
 SLUG_RE = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
 RECORD_FIELDS = ('schema_version', 'runtime_id', 'plan_slug', 'hostname', 'task_id', 'worktree', 'common_dir', 'adapter',
                  'state_dir', 'phase', 'pairing', 'start_args', 'services', 'updated_at', 'error')
@@ -139,6 +148,27 @@ def response_error(data: object, record: Record) -> str | None:
         readiness = data.get('readiness')
         detail = readiness.get('detail', '') if isinstance(readiness, dict) else ''
         return f'adapter did not confirm teardown (status {data.get("status")!r}): {bounded(str(detail), 500)}'
+    return None
+
+
+def plan_pending(content: str) -> bool:
+    """True when any task or group checkbox outside fenced examples is unchecked."""
+    fenced = False
+    for line in content.splitlines():
+        if FENCE.match(line):
+            fenced = not fenced
+        elif not fenced and PENDING_CHECKBOX.match(line):
+            return True
+    return False
+
+
+def plan_worktree(content: str) -> str | None:
+    fenced = False
+    for line in content.splitlines():
+        if FENCE.match(line):
+            fenced = not fenced
+        elif not fenced and (match := WORKTREE_FIELD.match(line)):
+            return match[1]
     return None
 
 
@@ -316,6 +346,88 @@ def release_claim(record: Record) -> None:
             path.unlink()
 
 
+@dataclass(frozen=True)
+class PlanArchive:
+    slug: str
+    plan: Path
+    destination: Path
+    skip: str | None = None
+
+
+def journal_path_of(journal: Path) -> str | None:
+    """The worktree path an execution journal recorded, or None when unreadable or absent."""
+    if journal.is_symlink() or not journal.is_file():
+        return None
+    try:
+        data = json.loads(journal.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    identity = data.get('identity') if isinstance(data, dict) else None
+    path = identity.get('path') if isinstance(identity, dict) else None
+    return path if isinstance(path, str) else None
+
+
+def find_plan(task: TaskFacts) -> PlanArchive | None:
+    """Locate this task's plan: by journal identity path, else by its Worktree: field."""
+    plans = task.root / PLANS_DIR
+    if plans.is_symlink() or not plans.is_dir():
+        return None
+    slug = next((j.name.removesuffix('.json') for j in sorted((plans / STATE_DIR).glob('*.json'))
+                 if not j.name.endswith('.run.json') and journal_path_of(j) == str(task.path)), None)
+    if slug is None:
+        for candidate in sorted(plans.glob('*.md')):
+            try:
+                if candidate.is_file() and not candidate.is_symlink() and plan_worktree(candidate.read_text(encoding='utf-8')) == task.name:
+                    slug = candidate.stem
+                    break
+            except (OSError, UnicodeError):
+                continue
+    if slug is None or not SLUG_RE.fullmatch(slug):
+        return None
+    plan = plans / f'{slug}.md'
+    destination = plans / COMPLETED_DIR / plan.name
+    if plan.is_symlink() or not plan.is_file():
+        return PlanArchive(slug, plan, destination, 'plan is not a regular file')
+    try:
+        pending = plan_pending(plan.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError) as exc:
+        return PlanArchive(slug, plan, destination, f'plan is unreadable: {exc}')
+    if pending:
+        return PlanArchive(slug, plan, destination, 'plan has pending tasks or groups')
+    if (plans / STATE_DIR / f'{slug}.lock').exists():
+        return PlanArchive(slug, plan, destination, 'plan is locked')
+    if (plans / COMPLETED_DIR).is_symlink():
+        raise FinishError(f'refusing symlinked completed-plan directory: {plans / COMPLETED_DIR}')
+    for source, target in archive_moves(plans, slug):
+        if source.exists() and (target.exists() or target.is_symlink()):
+            raise FinishError(f'completed plan destination already exists: {target}; rename or remove it before finishing')
+    return PlanArchive(slug, plan, destination)
+
+
+def archive_moves(plans: Path, slug: str) -> list[tuple[Path, Path]]:
+    completed = plans / COMPLETED_DIR
+    return [(plans / f'{slug}.md', completed / f'{slug}.md'),
+            *((plans / STATE_DIR / f'{slug}{s}', completed / STATE_DIR / f'{slug}{s}') for s in STATE_SUFFIXES)]
+
+
+def archive_plan(archive: PlanArchive) -> dict[str, object]:
+    """Move the plan and its journal into _plans/completed/ without ever overwriting."""
+    plans = archive.plan.parent
+    moved: list[str] = []
+    try:
+        (plans / COMPLETED_DIR / STATE_DIR).mkdir(parents=True, exist_ok=True)
+        for source, target in archive_moves(plans, archive.slug):
+            if source.is_symlink() or not source.is_file():
+                continue
+            os.link(source, target)  # fails instead of replacing an existing archive
+            source.unlink()
+            moved.append(str(target))
+    except OSError as exc:
+        LOGGER.warning('plan %s was not fully archived: %s', archive.slug, exc)
+        return {'plan': archive.slug, 'result': 'failed', 'error': bounded(str(exc)), 'moved': moved}
+    return {'plan': archive.slug, 'result': 'archived', 'destination': str(archive.destination), 'moved': moved}
+
+
 def save_record(location: Path, record: Record) -> None:
     record.updated_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     atomic_write(location, json.dumps(asdict(record), sort_keys=True, indent=2) + '\n')
@@ -369,10 +481,12 @@ def finish(name: str, *, branch: str | None, runner: list[str], dry_run: bool = 
     cwd = Path.cwd()
     task = task_facts(runner, cwd, name)
     records = owned_records(task)
+    archive = find_plan(task)
     preflight = faur_finish(runner, cwd, name, branch, dry_run=True, remove=remove)
     report: dict[str, object] = {'task': name, 'task_id': task.task_id, 'worktree': str(task.path), 'branch': branch,
                                  'mode': 'remove' if remove else 'finish', 'dry_run': dry_run, 'preflight': preflight,
-                                 'previews': [{'runtime_id': r.runtime_id, 'plan_slug': r.plan_slug, 'phase': r.phase} for _, r in records]}
+                                 'previews': [{'runtime_id': r.runtime_id, 'plan_slug': r.plan_slug, 'phase': r.phase} for _, r in records],
+                                 'plan_archive': archive_preview(archive)}
     if dry_run:
         report['teardown'] = 'not run during dry-run'
         return report
@@ -384,7 +498,17 @@ def finish(name: str, *, branch: str | None, runner: list[str], dry_run: bool = 
         # Cleanup state is discarded only after verified removal (and integration, for finish).
         if not directory.is_symlink() and directory.parent == task.root / FAUR_RUNS:
             shutil.rmtree(directory)
+    if archive is not None and archive.skip is None:
+        report['plan_archive'] = archive_plan(archive)
     return report
+
+
+def archive_preview(archive: PlanArchive | None) -> dict[str, object]:
+    if archive is None:
+        return {'result': 'skipped', 'reason': 'no plan found for this task'}
+    if archive.skip:
+        return {'plan': archive.slug, 'result': 'skipped', 'reason': archive.skip}
+    return {'plan': archive.slug, 'result': 'pending', 'destination': str(archive.destination)}
 
 
 def build_parser() -> argparse.ArgumentParser:
