@@ -20,7 +20,7 @@ from policy import org_repo, subject_error
 
 LOGGER = logging.getLogger('plan-file')
 SLUG_RE = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
-MAX_PLAN_SLUG = 64
+MAX_PLAN_SLUG = 63
 HASH_RE = re.compile(r'^[0-9a-f]{40}(?:[0-9a-f]{24})?$')
 CHECKBOX = re.compile(r'^- \[([ xX])\] (\S.*)$')
 METADATA = re.compile(r'^(  |    )- (Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome):\s*(.*)$')

@@ -21,7 +21,7 @@ Read the matching mode reference completely before acting:
 - For `run:`, alone or combined with `execute:`, read `run-workflow.md` (and
   `execute-workflow.md` for a combined request).
 
-Plan arguments are always lowercase kebab-case slugs of at most 64
+Plan arguments are always lowercase kebab-case slugs of at most 63
 characters, without an `.md` suffix.
 The helper maps a slug to `<plan-root>/_plans/<slug>.md`; never accept a path or
 search worktrees for another copy. It determines whether the Git context is a
