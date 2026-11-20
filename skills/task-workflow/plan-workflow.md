@@ -4,7 +4,8 @@ Planning inspects the target repository and creates only an external readable
 plan. It must not change tracked files, create a worktree, or commit. Read
 `plan-format.md`; investigate enough for another agent to execute the content.
 
-Choose the user's lowercase kebab-case slug or a short descriptive one. Resolve
+Choose the user's lowercase kebab-case slug or a short descriptive one, at
+most 64 characters. Resolve
 the canonical location from the target repository:
 
 ```sh

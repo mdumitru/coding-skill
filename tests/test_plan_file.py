@@ -149,6 +149,13 @@ class PlanFileTests(unittest.TestCase):
                 with self.assertRaises(plan_file.PlanFileError):
                     plan_file.resolve_plan(slug, cwd=repository, create_parent=True)
 
+    def test_slug_length_is_capped_at_64(self) -> None:
+        repository = self.fixture.plain()
+        path, _ = plan_file.resolve_plan("a" * 64, cwd=repository, create_parent=True)
+        self.assertEqual(path.name, "a" * 64 + ".md")
+        with self.assertRaisesRegex(plan_file.PlanFileError, "at most 64 characters"):
+            plan_file.resolve_plan("a" * 65, cwd=repository, create_parent=True)
+
     def test_explicit_markdown_suffix_is_rejected(self) -> None:
         repository = self.fixture.plain()
         with self.assertRaisesRegex(plan_file.PlanFileError, "omit the .md suffix"):

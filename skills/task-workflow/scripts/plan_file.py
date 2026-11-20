@@ -20,6 +20,7 @@ from policy import org_repo, subject_error
 
 LOGGER = logging.getLogger('plan-file')
 SLUG_RE = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
+MAX_PLAN_SLUG = 64
 HASH_RE = re.compile(r'^[0-9a-f]{40}(?:[0-9a-f]{24})?$')
 CHECKBOX = re.compile(r'^- \[([ xX])\] (\S.*)$')
 METADATA = re.compile(r'^(  |    )- (Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome):\s*(.*)$')
@@ -136,6 +137,8 @@ def resolve_plan(slug: str, *, cwd: Path | None = None, create_parent: bool = Fa
         raise PlanFileError('plan slug must omit the .md suffix')
     if not SLUG_RE.fullmatch(slug):
         raise PlanFileError('plan slug must be lowercase kebab-case and start with a letter')
+    if len(slug) > MAX_PLAN_SLUG:
+        raise PlanFileError(f'plan slug must be at most {MAX_PLAN_SLUG} characters')
     context = git_context(cwd)
     expected = context.plan_root / f'{slug}.md'
     path = expected.resolve()
@@ -586,7 +589,7 @@ def prune_target(path: Path, context: GitContext, cwd: Path, live: tuple[set[Pat
 
     if path.is_symlink() or not path.is_file():
         return skip('plan is not a regular file')
-    if not SLUG_RE.fullmatch(slug):
+    if not SLUG_RE.fullmatch(slug) or len(slug) > MAX_PLAN_SLUG:
         return skip('plan name is not a valid slug')
     try:
         plan = read_plan(path, context)
