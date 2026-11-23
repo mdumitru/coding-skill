@@ -55,6 +55,62 @@ class WorkflowTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def add_remote(self, name: str) -> Path:
+        remote = self.root / name
+        run_git('clone', '-q', str(self.repo), str(remote), cwd=self.root)
+        run_git('remote', 'add', name, str(remote), cwd=self.repo)
+        return remote
+
+    def commit_change(self, path: Path, filename: str) -> str:
+        (path / filename).write_text('upstream change\n')
+        run_git('add', filename, cwd=path)
+        run_git('-c', 'user.name=Tests', '-c', 'user.email=test@example.invalid',
+                'commit', '-qm', f'add {filename}', cwd=path)
+        return workflow.git_output(path, 'rev-parse', 'HEAD')
+
+    def test_planning_sync_and_new_execution_refresh_but_resume_keeps_history(self) -> None:
+        origin = self.add_remote('origin')
+        mirror = self.add_remote('mirror')
+        branch = workflow.git_output(self.repo, 'branch', '--show-current')
+        run_git('fetch', 'origin', cwd=self.repo)
+        run_git('branch', f'--set-upstream-to=origin/{branch}', cwd=self.repo)
+        run_git('config', 'remote.mirror.skipFetchAll', 'true', cwd=self.repo)
+        planning_head = self.commit_change(origin, 'planned.txt')
+        mirror_head = self.commit_change(mirror, 'other-remote.txt')
+
+        sync = subprocess.run([sys.executable, str(SCRIPTS / 'workflow.py'), 'sync'],
+                              cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(sync.returncode, 0, sync.stderr)
+        self.assertEqual(workflow.git_output(self.repo, 'rev-parse', 'HEAD'), planning_head)
+        self.assertEqual(workflow.git_output(self.repo, 'rev-parse', f'mirror/{branch}'), mirror_head)
+        self.assertFalse((self.plan.parent / '.state').exists())
+
+        execution_head = self.commit_change(origin, 'already-resolved.txt')
+        with working_directory(self.repo):
+            workflow.start('example', runner=['unused'])
+            self.assertTrue((self.repo / 'already-resolved.txt').is_file())
+            self.assertEqual(workflow.begin('example').active.start_head, execution_head)
+            self.commit_change(origin, 'after-start.txt')
+            self.assertEqual(workflow.start('example', runner=['unused']).active.start_head, execution_head)
+            self.assertEqual(workflow.git_output(self.repo, 'rev-parse', 'HEAD'), execution_head)
+
+    def test_failed_fetch_and_divergence_stop_before_saving_execution(self) -> None:
+        origin = self.add_remote('origin')
+        self.commit_change(origin, 'remote.txt')
+        local_head = self.commit_change(self.repo, 'local.txt')
+        run_git('remote', 'add', 'unavailable', str(self.root / 'missing'), cwd=self.repo)
+
+        with working_directory(self.repo):
+            with self.assertRaisesRegex(StateError, 'fetch .*unavailable.*failed'):
+                workflow.start('example', runner=['unused'])
+            self.assertFalse(workflow.state_path(self.plan).exists())
+            run_git('remote', 'remove', 'unavailable', cwd=self.repo)
+            with self.assertRaisesRegex(StateError, 'merge --ff-only.*failed'):
+                workflow.start('example', runner=['unused'])
+            self.assertFalse(workflow.state_path(self.plan).exists())
+            self.assertEqual(workflow.git_output(self.repo, 'rev-parse', 'HEAD'), local_head)
+            self.assertTrue(workflow.clean(self.repo))
+
     def test_plain_start_begin_and_safe_repeat(self) -> None:
         with working_directory(self.repo):
             state = workflow.start('example', runner=['unused'])
@@ -190,6 +246,11 @@ class RealFaurStartupTests(unittest.TestCase):
             plan.parent.mkdir()
             plan.write_text(executable_plan(faur=True))
             run_git('branch', 'example', cwd=launch)
+            seed = root / 'seed'
+            (seed / 'resolved.txt').write_text('already resolved upstream\n')
+            run_git('add', 'resolved.txt', cwd=seed)
+            run_git('commit', '-qm', 'resolve task upstream', cwd=seed)
+            upstream_head = workflow.git_output(seed, 'rev-parse', 'HEAD')
             runner = [sys.executable, str(SCRIPTS / 'workflow.py')]
             created = subprocess.run([*runner, 'start', 'example', '--faur-argv', raw], cwd=launch, capture_output=True, text=True)
             self.assertEqual(created.returncode, 0, created.stderr)
@@ -197,6 +258,9 @@ class RealFaurStartupTests(unittest.TestCase):
             self.assertEqual(state['identity']['name'], 'example-2')
             self.assertTrue(state['identity']['task_id'])
             task_path = Path(state['identity']['path'])
+            self.assertEqual(workflow.git_output(launch, 'rev-parse', 'HEAD'), upstream_head)
+            self.assertEqual(workflow.git_output(task_path, 'rev-parse', 'HEAD'), upstream_head)
+            self.assertEqual(state['launch']['head'], upstream_head)
             resumed = subprocess.run([*runner, 'start', 'example', '--faur-argv', raw], cwd=task_path, capture_output=True, text=True)
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             self.assertEqual(json.loads(resumed.stdout)['identity'], state['identity'])

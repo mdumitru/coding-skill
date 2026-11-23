@@ -237,6 +237,77 @@ def clean(path: Path) -> bool:
     return not git_output(path, 'status', '--porcelain', '--untracked-files=all')
 
 
+def sync_git(path: Path, *args: str) -> str:
+    result = subprocess.run(['git', *args], cwd=path, capture_output=True, text=True)
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise StateError(f"git {' '.join(args)} failed in {path}: {detail}")
+    return result.stdout.strip()
+
+
+def remote_upstream(path: Path, branch: str, remotes: list[str], runner: list[str],
+                    faur_data: dict[str, object] | None) -> str:
+    """Resolve the branch's remote upstream, following recorded task bases when needed."""
+    start_branch = branch
+    seen: set[str] = set()
+    remote_refs = set(git_output(path, 'for-each-ref', '--format=%(refname)', 'refs/remotes').splitlines())
+    while branch not in seen:
+        seen.add(branch)
+        upstream = git_output(path, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{branch}')
+        if upstream and not upstream.startswith('refs/heads/'):
+            return upstream
+        if upstream:
+            branch, faur_data = upstream.removeprefix('refs/heads/'), None
+            continue
+        matches = [f'refs/remotes/{remote}/{branch}' for remote in remotes
+                   if f'refs/remotes/{remote}/{branch}' in remote_refs]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            break
+        lookup = object_value(faur_data.get('task'), 'task context') if faur_data else {}
+        if lookup.get('status') != 'valid':
+            break
+        record = object_value(lookup.get('record'), 'task record')
+        base = object_value(record.get('base', {}), 'task base')
+        if base.get('explicit') is True:
+            ref = string_value(base.get('ref'), 'task base ref')
+            if ref in remote_refs or f'refs/remotes/{ref}' in remote_refs:
+                return ref if ref in remote_refs else f'refs/remotes/{ref}'
+            branch, faur_data = ref.removeprefix('refs/heads/'), None
+            continue
+        launch = object_value(record.get('launch'), 'task launch')
+        launch_path = Path(string_value(launch.get('path'), 'task launch path'))
+        faur_data = run_faur(runner, launch_path, 'context', '--json')
+        identity = context_identity(faur_data, str(git_context(path).common_dir))
+        if identity.path != str(launch_path) or identity.branch != launch.get('branch'):
+            raise StateError(f'recorded task launch changed: {launch_path}')
+        branch = identity.branch
+    raise StateError(f'cannot determine a unique remote upstream for {start_branch}; configure its upstream or select a tracked worktree')
+
+
+def sync_branch(path: Path, *, runner: list[str], faur_data: dict[str, object] | None = None) -> str:
+    """Fetch every configured remote and apply only a safe fast-forward to the target."""
+    branch = git_output(path, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+    if in_progress(path):
+        raise StateError(f'finish the Git operation in progress before syncing {path}')
+    before = git_output(path, 'rev-parse', 'HEAD')
+    remotes = git_output(path, 'remote').splitlines()
+    if not remotes:
+        LOGGER.info('no Git remotes configured for %s', path)
+        return before
+    for remote in remotes:
+        sync_git(path, 'fetch', '--prune', '--', remote)
+    upstream = remote_upstream(path, branch, remotes, runner, faur_data)
+    upstream_head = sync_git(path, 'rev-parse', '--verify', f'{upstream}^{{commit}}')
+    if git_output(path, 'symbolic-ref', '--quiet', '--short', 'HEAD') != branch:
+        raise StateError(f'branch changed while fetching in {path}; retry from the intended worktree')
+    sync_git(path, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', upstream_head)
+    head = git_output(path, 'rev-parse', 'HEAD')
+    LOGGER.info('%s %s %s at %s', branch, 'fast-forwarded to' if head != before else 'contains', upstream, head)
+    return head
+
+
 def start(slug: str, *, runner: list[str], existing: str | None = None, recover_task_id: str | None = None) -> Execution:
     path, context = resolve_plan(slug)
     with plan_lock(path):
@@ -257,33 +328,29 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
             state = Execution(1, str(path), common, plan.digest, 'prepared', runner, str(Path.cwd().resolve()), requested_slug=plan.worktree, group_protocol=group_protocol(plan))
             if any(g.completed for g in plan.groups):
                 raise StateError('checked groups require their original execution checkpoint journal; cannot adopt bare group Evidence')
-            if context.is_faur:
+            if context.is_faur and existing:
                 data = run_faur(runner, Path.cwd(), 'context', '--json')
-                launch = context_identity(data, common)
+                context_identity(data, common)
                 state.launch = object_value(data.get('worktree'), 'launch')
-                if existing:
-                    reused = run_faur(runner, Path.cwd(), 'context', existing, '--json')
-                    state.identity = context_identity(reused, common)
-                    state.response = reused
-                    if state.identity.task_id is None and plan.launch_worktree:
-                        legacy_launch = run_faur(runner, Path(plan.launch_worktree), 'context', '--json')
-                        checked = context_identity(legacy_launch, common)
-                        if checked.path != plan.launch_worktree or checked.branch != plan.launch_branch:
-                            raise StateError('legacy launch metadata disagrees with faur context')
-                        state.launch = object_value(legacy_launch.get('worktree'), 'legacy launch')
-                    state.phase = 'created'
-                else:
-                    # Dry-run proves task capability and lets faur select the preview identity.
-                    state.preview = run_faur(runner, Path.cwd(), 'add', str(plan.worktree), '--task', '--unique', '--json', '--dry-run')
-                    if state.preview.get('dry_run') is not True or not isinstance(state.preview.get('worktree'), dict):
-                        raise StateError('faur does not support strict task creation previews')
-                del launch  # Identity selection belongs to faur; persist its actual response.
-            else:
+                reused = run_faur(runner, Path.cwd(), 'context', existing, '--json')
+                state.identity = context_identity(reused, common)
+                sync_branch(Path(state.identity.path), runner=runner, faur_data=reused)
+                state.response = reused
+                if state.identity.task_id is None and plan.launch_worktree:
+                    legacy_launch = run_faur(runner, Path(plan.launch_worktree), 'context', '--json')
+                    checked = context_identity(legacy_launch, common)
+                    if checked.path != plan.launch_worktree or checked.branch != plan.launch_branch:
+                        raise StateError('legacy launch metadata disagrees with faur context')
+                    state.launch = object_value(legacy_launch.get('worktree'), 'legacy launch')
+                state.phase = 'created'
+            elif not context.is_faur:
                 if existing:
                     raise StateError('--existing is only valid in a faur workspace')
                 state.identity = plain_identity(context, Path.cwd())
+                sync_branch(Path(state.identity.path), runner=runner)
                 state.phase = 'created'
-            save(path, state)
+            if state.phase == 'created':
+                save(path, state)
         if state.phase == 'creating' and state.response is not None:
             state.identity = created_identity(state.response, common)
             state.phase = 'created'
@@ -310,9 +377,18 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
         if state.phase == 'prepared':
             if plan.digest != state.plan_digest:
                 raise StateError('plan drift before creation')
+            data = run_faur(runner, Path.cwd(), 'context', '--json')
+            launch = context_identity(data, common)
+            head = sync_branch(Path(launch.path), runner=runner, faur_data=data)
+            state.launch = {**object_value(data.get('worktree'), 'launch'), 'head': head}
+            # Faur selects the task identity using the refs fetched by sync_branch.
+            add = ('add', str(state.requested_slug), '--task', '--unique', '--json', '--no-fetch')
+            state.preview = run_faur(runner, Path.cwd(), *add, '--dry-run')
+            if state.preview.get('dry_run') is not True or not isinstance(state.preview.get('worktree'), dict):
+                raise StateError('faur does not support strict task creation previews')
             state.phase = 'creating'
             save(path, state)
-            response = run_faur(runner, Path.cwd(), 'add', str(state.requested_slug), '--task', '--unique', '--json')
+            response = run_faur(runner, Path.cwd(), *add)
             state.response = response
             save(path, state)  # Preserve acknowledgement even if validation fails.
             state.identity = created_identity(response, common)
@@ -712,6 +788,8 @@ def revise(slug: str, content_path: Path | None) -> Execution:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='operation', required=True)
+    sync = sub.add_parser('sync', help='fetch remotes and fast-forward the current worktree before planning')
+    sync.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')
     for name in ('start', 'begin', 'complete', 'audit', 'report', 'revise', 'group-next', 'group-begin', 'group-release', 'group-complete'):
         p = sub.add_parser(name)
         p.add_argument('slug')
@@ -736,6 +814,13 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
     args = build_parser().parse_args(argv)
     try:
+        if args.operation == 'sync':
+            runner = json_strings(args.faur_argv, 'faur argv')
+            context = git_context()
+            data = run_faur(runner, Path.cwd(), 'context', '--json') if context.is_faur else None
+            identity = context_identity(data, str(context.common_dir)) if data else plain_identity(context, Path.cwd())
+            sync_branch(Path(identity.path), runner=runner, faur_data=data)
+            return 0
         if args.operation == 'start':
             state = start(args.slug, runner=json_strings(args.faur_argv, 'faur argv'), existing=args.existing, recover_task_id=args.recover_task_id)
         elif args.operation == 'group-next':

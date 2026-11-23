@@ -151,7 +151,13 @@ The task-workflow skill carries a self-contained standard-library runner.
 Plans remain readable Markdown in the canonical external `_plans/` directory;
 atomic journals and exclusive per-plan locks live in `_plans/.state/`. Planning
 creates artifacts with `plan_file.py init`; execution uses `workflow.py start`,
-`begin`, and `complete`. Completion runs explicit verification argv, enforces
+`begin`, and `complete`. Before investigating, `workflow.py sync` fetches all
+configured remotes and fast-forwards the target branch. A new execution repeats
+that check before creating its task worktree or starting in place. If no upstream
+is configured, the runner can use a unique same-name remote branch or a recorded
+faur task base. Sync failures stop new work. Existing runs resume their recorded
+history. Check the refreshed checkout for changes that already meet the task's
+acceptance conditions. Completion runs explicit verification argv, enforces
 commit/path policy, commits once, and writes progress with evidence. `audit`
 checks the complete commit/evidence chain, and `report --markdown` shows recorded
 facts. See the skill's plan-format reference for syntax and crash recovery.

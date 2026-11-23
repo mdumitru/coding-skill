@@ -13,12 +13,22 @@ From the target repository, run:
 python3 <task-workflow-dir>/scripts/workflow.py start <slug>
 ```
 
-The runner validates executable metadata, locks the canonical external plan,
-and delegates faur identity and strict unique task creation to faur. It updates
+The runner validates executable metadata and locks the canonical external plan.
+Before starting a new run, it fetches every configured remote and fast-forwards
+the target branch if needed. In a faur workspace it refreshes the launch branch
+before creating a task worktree, or the explicitly authorized `--existing`
+worktree when reusing one. A fetch failure, unresolved upstream, or diverged
+branch stops startup. A repository with zero configured remotes uses local HEAD.
+
+Faur owns task identity and strict unique creation. Startup updates the plan's
 Worktree/Launch fields atomically using faur's response. Plain repositories work
-in place. Use the returned identity path for all subsequent work. For an
-existing run, call start from its recorded task path; interrupted startup may
-require its recorded origin as described in the diagnostic.
+in place. Use the returned path for all subsequent work. Before editing, check
+the plan's acceptance conditions against the refreshed checkout. Use the
+runner's verified no-change outcome for work upstream has already completed.
+
+For an existing run, call start from its recorded task path. The runner resumes
+its recorded history and pending transactions. Interrupted startup may require
+its recorded origin as described in the diagnostic.
 
 An old faur version is a blocker: relay the diagnostic. When explicitly using
 a companion project, supply `--faur-argv` as a JSON executable argv prefix;

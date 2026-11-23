@@ -1,8 +1,18 @@
 # `plan:` Mode
 
-Planning inspects the target repository and creates only an external readable
-plan. It must not change tracked files, create a worktree, or commit. Read
-`plan-format.md`; investigate enough for another agent to execute the content.
+Before investigating, refresh the target worktree:
+
+```sh
+python3 <task-workflow-dir>/scripts/workflow.py sync
+```
+
+This fetches every configured remote and fast-forwards the current branch if
+needed. Stop and report a sync failure. Check the refreshed checkout against
+the request before writing a plan. If upstream already resolved it, report
+the relevant evidence and skip creating a plan.
+
+Read `plan-format.md` and investigate enough for another agent to execute the
+content. After the refresh, planning writes only the external readable plan.
 
 Choose the user's lowercase kebab-case slug or a short descriptive one, at
 most 63 characters. Resolve

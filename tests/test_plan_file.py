@@ -77,7 +77,11 @@ class RepositoryFixture:
         workspace.mkdir()
         run_git("clone", "--quiet", "--bare", str(seed), ".bare", cwd=workspace)
         run_git("--git-dir=.bare", "worktree", "add", "--quiet", "main", cwd=workspace)
-        return workspace, workspace / "main"
+        launch = workspace / "main"
+        run_git("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=launch)
+        run_git("fetch", "--quiet", "origin", cwd=launch)
+        run_git("branch", "--set-upstream-to=origin/main", cwd=launch)
+        return workspace, launch
 
 
 class PlanFileTests(unittest.TestCase):

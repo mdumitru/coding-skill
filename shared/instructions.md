@@ -58,6 +58,15 @@ authorizes finish or a PR.
 At any point, warn me clearly about conflicts, failures, ambiguous state, or
 anything else that did not go smoothly or requires my attention.
 
+## Refresh before new work
+
+Before investigating or implementing a new repository task, refresh the target
+worktree with the task-workflow skill's `scripts/workflow.py sync`. A new
+`execute:` run refreshes it through `workflow.py start`. Use the refreshed
+checkout to check whether upstream already resolved the request. Stop and
+report any fetch or fast-forward failure before starting work. Resume an
+existing execution from its recorded worktree and checkpoint.
+
 ## Local environment
 
 Before running any check, test, linter, build, commit, PR, `faur` command, or
