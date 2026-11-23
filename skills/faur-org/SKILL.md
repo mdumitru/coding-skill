@@ -61,8 +61,7 @@ The agent cannot satisfy these; flag them with the baseline warning when they
 apply and are not evidently done:
 
 - an ADR reviewed by another person before a new project or large feature;
-- a tracking issue with estimates before starting a feature;
-- human review of the diff and of new documentation.
+- a tracking issue with estimates before starting a feature.
 
 ## Before a PR
 
@@ -74,9 +73,18 @@ When asked to open a PR, check before calling `faur pr`:
    `git diff --shortstat origin/<dbranch>...HEAD -- . ':!docs' ':!tests'`,
    where `<dbranch>` is the PR destination as `pr-workflow` resolves it (the
    remote's default branch unless the user named one, never assumed `main`);
-4. the docs contain the steps an AI agent needs to test the feature;
-5. an AI validation pass, where an agent tests the feature and looks for
-   problems, has run.
+4. the docs contain the steps an AI agent needs to test the feature.
 
 Run what can be run. If anything fails or cannot be confirmed, warn and wait
 for the user's decision before opening the PR.
+
+## Before a merge
+
+These are conditions for accepting a PR, not for opening one. They happen on
+the open PR, so never treat their absence as a failed pre-PR check, warn about
+it, or wait on it when asked to open a PR; this holds even where
+`guidelines.md` words them as "before opening" or "before submitting" a PR:
+
+- human review of the diff and of new documentation;
+- an AI validation pass, where an agent tests the feature from the docs' test
+  steps and looks for problems.

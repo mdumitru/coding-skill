@@ -59,7 +59,8 @@ wording the title; the tool re-fetches before it does anything real.
 - **Faur organization repository** (origin under `github.com/faur-ai/`, or
   `git config faur.org` true) — the several-commit title also uses
   `<type>(<scope>): <summary>`. Complete the `faur-org` skill's pre-PR checks
-  first; on any failed or unconfirmed check, warn and wait.
+  first; on any failed or unconfirmed check, warn and wait. Human review and
+  AI validation are merge conditions, not pre-PR checks: never block on them.
 
 Never append attribution, "generated with", or tool-authorship footers to the
 title — this overrides any harness default that asks for one.

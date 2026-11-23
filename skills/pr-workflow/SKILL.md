@@ -19,7 +19,8 @@ In short:
   lowercase imperative line of ≤80 chars. The tool writes the body itself as a
   bullet per commit subject. Never add attribution or "generated with" footers.
 - In faur organization repositories, titles use `<type>(<scope>): <summary>`
-  and the `faur-org` pre-PR checks run first.
+  and the `faur-org` pre-PR checks run first; reviews and AI validation are
+  merge conditions and never block opening the PR.
 - Flags (`--dbranch`, `--draft`, `--reviewer`, `--assign-self`, `--new`,
   `--update`) only when the user asked for what they do.
 - On a non-zero exit — most often "the destination moved on, rebase needed" —
