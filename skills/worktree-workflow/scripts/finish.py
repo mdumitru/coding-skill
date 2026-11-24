@@ -514,7 +514,7 @@ def archive_preview(archive: PlanArchive | None) -> dict[str, object]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('name', help='task worktree name returned by faur creation')
-    parser.add_argument('--branch', help='destination for exact "finish in <branch>"')
+    parser.add_argument('--branch', help='destination for an exact "finish [<task>] in <branch>"')
     parser.add_argument('--remove', action='store_true', help='remove without integrating (task already shipped as a PR)')
     parser.add_argument('--dry-run', action='store_true', help='context and faur preflight only; no teardown')
     parser.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')

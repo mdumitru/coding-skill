@@ -149,6 +149,20 @@ class RoutingContractTests(unittest.TestCase):
         for name in ('SKILL.md', 'worktree-workflow.md'):
             self.assertIn('scripts/finish.py', (REPOSITORY / 'skills/worktree-workflow' / name).read_text())
 
+    def test_finish_accepts_task_named_forms(self) -> None:
+        documents = {
+            'instructions': (REPOSITORY / 'shared/instructions.md').read_text(),
+            'description': self.description('worktree-workflow'),
+            'SKILL.md': (REPOSITORY / 'skills/worktree-workflow/SKILL.md').read_text(),
+            'worktree-workflow.md': (REPOSITORY / 'skills/worktree-workflow/worktree-workflow.md').read_text(),
+            'execute-workflow.md': (REPOSITORY / 'skills/task-workflow/execute-workflow.md').read_text(),
+        }
+        for name, text in documents.items():
+            flat = ' '.join(text.split())
+            for form in ('`finish`', '`finish in <branch>`', '`finish <task>`', '`finish <task> in <branch>`'):
+                with self.subTest(document=name, form=form):
+                    self.assertIn(form, flat)
+
     def test_preview_skills_contain_no_application_specific_knowledge(self) -> None:
         import re
         forbidden = re.compile(r'(?i)\b(docker|compose|postgres(?:ql)?|mysql|redis|sqlite|npm|yarn|node(?:js)?|django|rails|flask|vite|'

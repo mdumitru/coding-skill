@@ -260,7 +260,8 @@ attributable, executes it, and runs attempt 2. There is never a third attempt
 or a second fix-up. A final `failed` or `error` is reported prominently but
 does not block `finish`.
 
-An exact `finish` or `finish in <branch>` goes through
+An exact `finish`, `finish in <branch>`, `finish <task>`, or
+`finish <task> in <branch>` (the `<task>` forms from any session) goes through
 `skills/worktree-workflow/scripts/finish.py`: faur context, faur dry-run,
 owned preview teardown, then the real faur finish. Dry-run never tears down;
 any teardown failure blocks the real finish and keeps the worktree and its

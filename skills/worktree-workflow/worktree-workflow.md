@@ -50,17 +50,22 @@ below).
 
 ## Exact finish authorization
 
-Only a later message exactly `finish` or `finish in <branch>` authorizes finish
-of an `execute:` task worktree. It also authorizes tearing down the task's
-repository previews. Use the task name recorded by execute and run the bundled wrapper, resolved by absolute
-path from this skill directory, from any worktree of the workspace:
+Only a later message exactly `finish`, `finish in <branch>`, `finish <task>`,
+or `finish <task> in <branch>` authorizes finish of an `execute:` task
+worktree. It also authorizes tearing down the task's repository previews. All
+four forms are equally valid, in the executing conversation or a new session;
+accept them without comment. The task name is `<task>` when given; otherwise
+the task this conversation's latest `execute:` recorded, else the launch
+worktree when `faur worktree context --json` reports it as a valid task. With
+none of these, ask which task to finish. Run the bundled wrapper, resolved by
+absolute path from this skill directory, from any worktree of the workspace:
 
 ```sh
 python3 <worktree-workflow-dir>/scripts/finish.py <task-name> --dry-run
 python3 <worktree-workflow-dir>/scripts/finish.py <task-name>
 ```
 
-For `finish in <branch>`, append `--branch <branch>` to both; the wrapper
+For an `in <branch>` form, append `--branch <branch>` to both; the wrapper
 passes it to both faur finish calls. `--faur-argv` takes a JSON argv prefix for
 a companion faur CLI. The wrapper, in order:
 

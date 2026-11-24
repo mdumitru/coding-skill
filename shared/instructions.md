@@ -41,9 +41,12 @@ read the `worktree-workflow` skill and confirm the target with `faur worktree
 context --json`; edit, verify, and commit there.
 
 Never push, open a PR, integrate, or remove a worktree unless I ask. After an
-`execute:` task is complete, only a new message exactly saying `finish` or `finish in
-<branch>` authorizes the finish workflow documented by the `worktree-workflow`
-skill: its wrapper runs faur's dry-run, tears down the task's repository
+`execute:` task is complete, only a new message exactly saying `finish`,
+`finish in <branch>`, `finish <task>`, or `finish <task> in <branch>`
+authorizes the finish workflow documented by the `worktree-workflow` skill.
+The forms naming `<task>` work from any session; the bare forms target this
+conversation's latest `execute:` task, else the launch worktree's task. Its
+wrapper runs faur's dry-run, tears down the task's repository
 previews, and only then runs `faur worktree finish`. A teardown failure blocks
 finish and keeps the worktree. Faur uses its recorded launch destination and
 verifies integration before removing the worktree and deleting its local task
