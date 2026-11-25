@@ -142,6 +142,20 @@ class RoutingContractTests(unittest.TestCase):
         self.assertIn('preview.py intent --execute-slug', run)
         self.assertIn('run-workflow.md', (REPOSITORY / 'skills/task-workflow/execute-workflow.md').read_text())
 
+    def test_issue_triggers_and_fix_contract_agree(self) -> None:
+        instructions = ' '.join((REPOSITORY / 'shared/instructions.md').read_text().split())
+        description = self.description('issue-workflow')
+        for keyword in ('`investigate-issue:', '`fix-issue:'):
+            self.assertIn(keyword, description)
+            self.assertIn(keyword, instructions)
+        self.assertIn('Only `execute:` and `fix-issue:` create a task worktree', instructions)
+        self.assertIn('`execute:` and `fix-issue:` create task worktrees', self.description('worktree-workflow'))
+        fix = (REPOSITORY / 'skills/issue-workflow/fix-issue.md').read_text()
+        for contract in ('`fix-issue-<number>`', 'faur pr "<title>" --close <number>',
+                         'faur worktree add <task> --task --json', '--remove'):
+            self.assertIn(contract, fix)
+        self.assertIn('`--close <list>`', (REPOSITORY / 'skills/pr-workflow/pr-workflow.md').read_text())
+
     def test_finish_teardown_routing_agrees(self) -> None:
         instructions = (REPOSITORY / 'shared/instructions.md').read_text()
         self.assertIn('previews', self.description('worktree-workflow'))

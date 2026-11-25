@@ -12,6 +12,7 @@ Skills here:
 | `faur-org` | faur organization repositories (origin under `github.com/faur-ai/`, or `git config faur.org true`): org guidelines that override `agent-baseline` |
 | `worktree-workflow` | work in place on the contextual [faur-git](https://github.com/faur-ai/faur-git) branch; `execute:` task worktrees are explicitly `finish`ed into an integration worktree after tearing down their previews, or removed after an explicit PR straight from the task branch |
 | `task-workflow` | a message containing the exact keyword `plan:`, `execute:`, or `run:` |
+| `issue-workflow` | `investigate-issue: <number>` (read-only investigation) or `fix-issue: <number>` (fix in the `fix-issue-<number>` worktree, directly or via `plan:`/`execute:`, then a PR closing the issue) |
 
 ## Install
 

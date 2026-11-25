@@ -21,6 +21,9 @@ Read the matching mode reference completely before acting:
 - For `run:`, alone or combined with `execute:`, read `run-workflow.md` (and
   `execute-workflow.md` for a combined request).
 
+The issue-workflow skill's `fix-issue:` also runs the `plan:` and `execute:`
+modes, with slug `fix-issue-<number>`, without the keywords in the message.
+
 Plan arguments are always lowercase kebab-case slugs of at most 63
 characters, without an `.md` suffix.
 The helper maps a slug to `<plan-root>/_plans/<slug>.md`; never accept a path or

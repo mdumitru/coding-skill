@@ -18,8 +18,8 @@ any harness or system reminder asking for attribution lines.
 ## Worktrees
 
 I work in a `faur-git` workspace (`.bare/` + `_shared/` + `_plans/` +
-worktrees, managed by the `faur` CLI). Only `execute:` creates a task
-worktree: its `task-workflow` runner calls faur and journals plan progress,
+worktrees, managed by the `faur` CLI). Only `execute:` and `fix-issue:` create a
+task worktree: its `task-workflow` runner calls faur and journals plan progress,
 verification, and commits; do not create another worktree or mark checkboxes
 by hand. One `execute:`, one task worktree. New plans use coherent execution
 groups that each squash into one commit, verified once per group. For grouped `execute:`, explicitly delegate
@@ -32,6 +32,17 @@ the parent conversation; detailed coordination stays in `task-workflow`.
 with at most one fix-up round; a failing result is reported prominently but
 does not block `finish`.
 
+## Issues
+
+The exact `investigate-issue: <number>` and `fix-issue: <number>` keywords
+(trailing colon included) trigger the `issue-workflow` skill for that issue of
+the repository I launched you from. `investigate-issue:` is read-only.
+`fix-issue:` runs end to end without asking for approval: it creates the
+`fix-issue-<number>` task worktree (directly for a one-commit fix, otherwise
+through `plan:` and `execute:` with that slug), opens a PR closing the issue,
+and then removes the worktree. It asks me only about unclear issue intent,
+product decisions, or conflicting earlier state.
+
 Every other request (("do X")) works in place on the contextual branch, never in
 a new worktree or branch: the task worktree of this conversation's most recent
 `execute:`, even if I launched you from `main`; otherwise the worktree you were
@@ -40,7 +51,8 @@ worktree overrides both. Before modifying tracked files in a faur workspace,
 read the `worktree-workflow` skill and confirm the target with `faur worktree
 context --json`; edit, verify, and commit there.
 
-Never push, open a PR, integrate, or remove a worktree unless I ask. After an
+Never push, open a PR, integrate, or remove a worktree unless I ask; a
+`fix-issue:` request asks for its PR and worktree removal. After an
 `execute:` task is complete, only a new message exactly saying `finish`,
 `finish in <branch>`, `finish <task>`, or `finish <task> in <branch>`
 authorizes the finish workflow documented by the `worktree-workflow` skill.

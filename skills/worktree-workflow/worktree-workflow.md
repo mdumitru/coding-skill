@@ -8,7 +8,9 @@ never parse the inventory array to choose a worktree or reconstruct paths.
 
 Only `execute:` creates a task worktree; the task-workflow skill's
 start/begin/complete runner owns those faur calls and its external plan/state
-mutations. Do not create a second worktree before calling start. Keep one task
+mutations. The one exception is the issue-workflow skill's direct
+`fix-issue:` path, which creates its `fix-issue-<number>` task worktree with
+`faur worktree add <name> --task --json` and owns that worktree the same way. Do not create a second worktree before calling start. Keep one task
 worktree per `execute:`, including when the agent was launched from another
 existing task worktree.
 

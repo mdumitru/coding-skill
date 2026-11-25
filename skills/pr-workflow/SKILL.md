@@ -22,7 +22,8 @@ In short:
   and the `faur-org` pre-PR checks run first; reviews and AI validation are
   merge conditions and never block opening the PR.
 - Flags (`--dbranch`, `--draft`, `--reviewer`, `--assign-self`, `--new`,
-  `--update`) only when the user asked for what they do.
+  `--update`, `--close`) only when the user asked for what they do. A
+  `fix-issue:` request is an explicit PR request and passes `--close <number>`.
 - On a non-zero exit — most often "the destination moved on, rebase needed" —
   stop, relay the message, and wait. Do not rebase or force anything through.
 - Report the PR URL and surface every warning the tool printed.

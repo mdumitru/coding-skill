@@ -3,7 +3,8 @@
 Shared between Codex and Claude.
 
 Run this **only when the user explicitly asks for a pull request** — "PR this",
-"open a PR", "make a pull request". Finishing a task, a passing test run, or a
+"open a PR", "make a pull request", or a `fix-issue:` request, which asks for a
+PR closing its issue. Finishing a task, a passing test run, or a
 clean worktree is never a reason to push or open a PR on your own.
 
 `faur pr` does the work: it fetches the destination, checks the branch is
@@ -81,6 +82,7 @@ Add flags only when the user asked for what they do:
 | assign it to them | `--assign-self` |
 | PR from a throwaway branch, leaving theirs alone | `--new` |
 | a PR is already open and the title/body should be refreshed | `--update` |
+| close issues when it merges | `--close <list>`: comma-separated numbers and ranges, e.g. `412,100-120` |
 
 `--sbranch` is for the rare case where the branch to merge is not the one
 checked out. Never pass `--dry-run` unless the user asks to preview.
