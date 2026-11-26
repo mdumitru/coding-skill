@@ -7,17 +7,19 @@ import hashlib
 import json
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from plan_file import (SLUG_RE, GitContext, Plan, PlanFileError, Task, git_context, git_output,
-                       Group, group_digest, group_message_error, lane_state_dir, mark_group_complete, message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
+                       Group, group_digest, group_message, group_message_error, lane_state_dir, mark_group_complete, mark_group_integrated,
+                       message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
 from policy import org_repo
 from state_io import StateError, atomic_write, exclusive_lock, lanes_root, plan_lock, plan_lanes_dir
 
@@ -87,11 +89,17 @@ class Execution:
     lanes: dict[str, dict[str, object]] = field(default_factory=dict)
     requeued: dict[str, dict[str, object]] = field(default_factory=dict)
     integration_order: list[str] = field(default_factory=list)
+    # Protocol 3: the task HEAD when execution started; the first integration starts from it.
+    start_head: str | None = None
 
 
-LANE_FIELDS = ('lanes', 'requeued', 'integration_order')
+LANE_FIELDS = ('lanes', 'requeued', 'integration_order', 'start_head')
 LANE_ENTRY = {'assignment': str, 'path': str, 'base': str, 'digest': str, 'status': str, 'exclusive': bool, 'attempt': int}
-LANE_STATUSES = {'dispatching', 'dispatched'}
+LANE_STATUSES = {'dispatching', 'dispatched', 'integrating', 'requeueing'}
+# A lane integration's journaled intent moves through these phases, in order.
+INTEGRATION_PHASES = ('started', 'picked', 'verified', 'committed', 'checkpointing')
+INTEGRATION_MODES = {'fast-forward', 'cherry-pick', 'no-change'}
+MERGE_DRIVER = 'task-workflow-json'
 LANE_PHASES = {'assigned', 'released', 'squashing', 'verified'}
 
 
@@ -150,14 +158,34 @@ def validate_lane_fields(state: Execution) -> None:
     if not isinstance(state.integration_order, list) or any(not isinstance(x, str) or not x for x in state.integration_order) \
             or len(set(state.integration_order)) != len(state.integration_order):
         raise StateError('invalid integration order')
-    if state.group_protocol != 3 and (state.lanes or state.requeued or state.integration_order):
+    if state.group_protocol != 3 and (state.lanes or state.requeued or state.integration_order or state.start_head is not None):
         raise StateError('lane state requires group protocol 3')
+    if state.start_head is not None:
+        string_value(state.start_head, 'execution start HEAD')
     for group_id, entry in state.lanes.items():
         for key, kind in LANE_ENTRY.items():
             if type(entry.get(key)) is not kind or (kind is str and not entry[key]):
                 raise StateError(f'lane {group_id} has an invalid {key}')
         if entry['status'] not in LANE_STATUSES or entry['attempt'] < 1 or not Path(str(entry['path'])).is_absolute():
             raise StateError(f'lane {group_id} has an invalid status, attempt or path')
+        intent = entry.get('integration')
+        if (entry['status'] == 'integrating') != (intent is not None):
+            raise StateError(f'lane {group_id} integration intent does not match its status')
+        if (entry['status'] == 'requeueing') != (entry.get('requeue') is not None):
+            raise StateError(f'lane {group_id} requeue intent does not match its status')
+        if entry.get('requeue') is not None:
+            requeue = object_value(entry['requeue'], f'lane {group_id} requeue')
+            if (requeue.get('hint') is None) != (requeue.get('ref') is None) or not isinstance(requeue.get('reason'), str):
+                raise StateError(f'lane {group_id} has an invalid requeue intent')
+        if intent is not None:
+            intent = object_value(intent, f'lane {group_id} integration')
+            if intent.get('phase') not in INTEGRATION_PHASES or intent.get('mode') not in INTEGRATION_MODES:
+                raise StateError(f'lane {group_id} has an unknown integration phase or mode')
+            for key in ('head', 'commit', 'base', 'wip_head'):
+                string_value(intent.get(key), f'lane {group_id} integration {key}')
+            for key in ('records', 'lane_evidence', 'evidence'):
+                if not isinstance(intent.get(key), list) or any(not isinstance(x, dict) for x in intent[key]):
+                    raise StateError(f'lane {group_id} integration has invalid {key}')
     if set(state.lanes) & set(state.integration_order):
         raise StateError('an integrated group still has a lane')
 
@@ -526,6 +554,8 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
                 plan = replace_plan(path, context, plan, content)
         from completion import import_completed
         state.records = import_completed(Path(state.identity.path), plan)
+        if state.group_protocol == 3 and state.start_head is None:
+            state.start_head = git_output(Path(state.identity.path), 'rev-parse', 'HEAD')
         state.plan_digest = plan.digest
         state.pending_digest = None
         state.phase = 'ready'
@@ -801,12 +831,19 @@ class LaneRefused(StateError):
     """Dispatch refused a lane it was building; the half-made lane is removed."""
 
 
-def lane_coordinator(context: GitContext, plan: Plan, state: Execution) -> Path:
-    """Coordinator lane commands run from the task worktree on a ready protocol-3 journal."""
+def lane_coordinator(context: GitContext, plan: Plan, state: Execution, *, read_only: bool = False) -> Path:
+    """Coordinator lane commands run from the task worktree on a ready protocol-3 journal.
+
+    read_only (lane-status) also accepts the pending checkpoint of an interrupted integration, to report it.
+    """
     worktree = check_identity(state, context)
     if state.group_protocol != 3:
         raise StateError('lane commands require a Parallel plan (group protocol 3)')
-    if state.phase != 'ready' or state.pending_digest or plan.digest != state.plan_digest:
+    pending = state.pending_digest
+    checkpointing = read_only and pending is not None and any(
+        e['status'] == 'integrating' and isinstance(e.get('integration'), dict)
+        and e['integration'].get('phase') == 'checkpointing' for e in state.lanes.values())
+    if state.phase != 'ready' or (pending and not checkpointing) or plan.digest not in {state.plan_digest, pending}:
         raise StateError('unresolved transaction or plan drift; preserve the lane journals')
     if state.active or state.active_group:
         raise StateError('protocol 3 runs children only inside lanes; resolve the sequential transaction first')
@@ -851,13 +888,17 @@ def lane_status(slug: str) -> dict[str, object]:
     path, context = resolve_plan(slug)
     plan = read_plan(path, context, runtime=True)
     state = load(path)
-    lane_coordinator(context, plan, state)
+    lane_coordinator(context, plan, state, read_only=True)
     lanes: dict[str, dict[str, object]] = {}
     for group_id, entry in state.lanes.items():
         journal = lane_state_path(path, group_id)
         lane = load_lane(path, group_id) if journal.exists() else None
         lanes[group_id] = {**entry, 'phase': lane.active_group.phase if lane and lane.active_group else None,
                            'commit': lane.active_group.commit if lane and lane.active_group else None}
+        intent = entry.get('integration')
+        if isinstance(intent, dict):
+            # The intent holds records, evidence and the Markdown checkpoint; report only where it stands.
+            lanes[group_id]['integration'] = {k: intent.get(k) for k in ('phase', 'mode', 'error')}
     return {'parallel': plan.parallel, 'slots': max(0, plan.parallel - len(state.lanes)), 'lanes': lanes,
             'requeued': state.requeued, 'integrated': state.integration_order, **lane_schedule(plan, state)}
 
@@ -925,6 +966,10 @@ def remove_lane(plan: Path, worktree: Path, group_id: str, lane: Path, links: li
         raise StateError(f'unregistered lane directory is not empty; review it: {lane}')
     lane_sidecar_path(lane).unlink(missing_ok=True)
     lane_state_path(plan, group_id).unlink(missing_ok=True)
+    for directory in (lane.parent, lane.parent.parent):
+        # Drop the plan's and repository's lane directories once their last lane is gone.
+        if directory.is_dir() and not directory.is_symlink() and not any(directory.iterdir()):
+            directory.rmdir()
 
 
 def create_lane(path: Path, plan: Plan, state: Execution, worktree: Path, group_id: str, entry: dict[str, object]) -> None:
@@ -955,12 +1000,23 @@ def lane_report(group_id: str, entry: dict[str, object], state: Execution) -> di
     return {'group_id': group_id, **entry, 'hint': state.requeued.get(group_id)}
 
 
+def busy_lane(state: Execution, action: str, group_id: str) -> None:
+    """Integration is serial: refuse another lane command while a lane is integrating or requeueing."""
+    for other, entry in state.lanes.items():
+        if other != group_id and entry['status'] in {'integrating', 'requeueing'}:
+            command = 'lane-integrate' if entry['status'] == 'integrating' else 'lane-requeue'
+            raise StateError(f'cannot {action} {group_id} while lane {other} is {entry["status"]}; '
+                             f'resume it first with {command} --group {other}')
+
+
 def lane_dispatch(slug: str, group_id: str) -> dict[str, object]:
     """Create a detached lane for one ready group and return its token; a repeat returns the same lane."""
     path, context = resolve_plan(slug)
     with plan_lock(path):
         plan = read_plan(path, context, runtime=True)
         state = load(path)
+        # Before the coordinator checks: a checkpointing integration leaves a pending digest it would refuse unnamed.
+        busy_lane(state, 'dispatch', group_id)
         worktree = lane_coordinator(context, plan, state)
         entry = state.lanes.get(group_id)
         if entry is None:
@@ -993,6 +1049,9 @@ def lane_dispatch(slug: str, group_id: str) -> dict[str, object]:
             state.lanes[group_id] = entry
             # Journal the lane before creating it, so an interruption resumes instead of leaking it.
             save(path, state)
+        if entry['status'] in {'integrating', 'requeueing'}:
+            command = 'lane-integrate' if entry['status'] == 'integrating' else 'lane-requeue'
+            raise StateError(f'lane {group_id} is {entry["status"]}; resume it with {command}')
         if entry['status'] == 'dispatching':
             try:
                 create_lane(path, plan, state, worktree, group_id, entry)
@@ -1202,6 +1261,360 @@ def lane_group_complete(path: Path, context: GitContext, group_id: str | None, a
             raise
 
 
+class IntegrationFailed(StateError):
+    """The lane's commit does not land on the task branch: a conflict, a failed re-Verify or a refused commit."""
+
+
+def merge_options(path: Path, plan: Plan) -> list[str]:
+    """`-c` options routing Merge json paths to the JSON driver; never written to repository config."""
+    if not plan.merge_json:
+        return []
+    attributes = lane_state_dir(path) / 'merge.gitattributes'
+    atomic_write(attributes, ''.join(f'{pattern} merge={MERGE_DRIVER}\n' for pattern in plan.merge_json))
+    driver = Path(__file__).resolve().parent / 'json_merge.py'
+    command = f'{shlex.quote(sys.executable)} {shlex.quote(str(driver))} %O %A %B'
+    return ['-c', f'core.attributesFile={attributes}', '-c', f'merge.{MERGE_DRIVER}.name=task-workflow JSON merge',
+            '-c', f'merge.{MERGE_DRIVER}.driver={command}']
+
+
+def integration_intent(path: Path, context: GitContext, plan: Plan, state: Execution, worktree: Path,
+                       group_id: str, assignment: str) -> dict[str, object]:
+    """Check a verified lane and the clean task worktree; return the intent journaled before HEAD moves."""
+    scope = lane_scope(path, context, group_id, assignment, from_lane=False)
+    lane, group = scope.lane, scope.group
+    active = lane.active_group
+    assert active is not None
+    if lane.active is not None or active.phase != 'verified' or active.commit is None or active.wip_head is None:
+        raise StateError(f'lane {group_id} is not verified; run group-release and group-complete --accepted in the lane first')
+    if in_progress(scope.worktree) or not clean(scope.worktree) or git_output(scope.worktree, 'rev-parse', 'HEAD') != active.end_head:
+        raise StateError(f'lane {group_id} changed after its verification; review it or lane-requeue it')
+    if not successful_evidence(group.verify, active.evidence):
+        raise StateError(f'lane {group_id} lacks its successful group Verify evidence')
+    lane_chain(scope.worktree, scope, head=None)
+    if lane.records[-1].get('end_head') != active.wip_head:
+        raise StateError(f'lane {group_id} squash does not cover its WIP chain')
+    from completion import commit_facts
+    if active.commit == 'no-change':
+        if active.tree != git_output(scope.worktree, 'rev-parse', f'{lane.base}^{{tree}}'):
+            raise StateError(f'lane {group_id} no-change outcome does not match its base')
+    else:
+        facts = commit_facts(scope.worktree, active.commit)
+        if (facts.parent, facts.tree, facts.message) != (lane.base, active.tree, group_message(group)):
+            raise StateError(f'lane {group_id} commit no longer matches its verified tree and message')
+    if in_progress(worktree) or not clean(worktree):
+        raise StateError('integration requires a clean task worktree without Git operations in progress')
+    try:
+        error = group_message_error(group, org=org_repo(worktree))
+    except ValueError as exc:
+        raise StateError(str(exc)) from exc
+    if error:
+        raise StateError(f'{error}; revise the group Commit')
+    head = git_output(worktree, 'rev-parse', 'HEAD')
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', lane.base, head], cwd=worktree, capture_output=True).returncode:
+        raise StateError(f'lane {group_id} base is not on the task branch')
+    mode = 'no-change' if active.commit == 'no-change' else 'fast-forward' if head == lane.base else 'cherry-pick'
+    return {'phase': 'started', 'mode': mode, 'head': head, 'commit': active.commit, 'base': lane.base,
+            'wip_head': active.wip_head, 'lane_tree': active.tree, 'records': lane.records,
+            'lane_evidence': active.evidence, 'tree': None, 'evidence': [], 'result': None, 'checkpoint': None}
+
+
+def restore_task_worktree(worktree: Path, head: str) -> None:
+    """Return the task worktree to its journaled pre-integration HEAD; it was clean when the intent was journaled."""
+    sync_git(worktree, 'reset', '--quiet', '--hard', head)
+    sync_git(worktree, 'clean', '-fdq')
+    if git_output(worktree, 'rev-parse', 'HEAD') != head or not clean(worktree) or in_progress(worktree):
+        raise StateError(f'cannot restore the task worktree to {head}; review it before retrying')
+
+
+def staged_only(worktree: Path) -> bool:
+    """True when every change is staged: no unstaged edits and no untracked files."""
+    return (subprocess.run(['git', 'diff', '--quiet'], cwd=worktree).returncode == 0
+            and not git_output(worktree, 'ls-files', '--others', '--exclude-standard'))
+
+
+def integrate_steps(path: Path, context: GitContext, plan: Plan, state: Execution, worktree: Path,
+                    group: Group, entry: dict[str, object]) -> None:
+    """Move HEAD for one journaled intent; every phase resumes after an interruption."""
+    from completion import commit_facts, verification
+    intent = entry['integration']
+    assert isinstance(intent, dict)
+    pre, commit, mode = str(intent['head']), str(intent['commit']), intent['mode']
+    if intent['phase'] == 'started':
+        head = git_output(worktree, 'rev-parse', 'HEAD')
+        if mode == 'no-change':
+            intent.update(result='no-change', evidence=intent['lane_evidence'], phase='committed')
+        elif mode == 'fast-forward':
+            if head == pre:
+                sync_git(worktree, 'merge', '--ff-only', '--no-autostash', '--quiet', commit)
+            elif head != commit:
+                raise StateError('task HEAD moved during the integration; preserve the journal for review')
+            intent.update(result=commit, evidence=intent['lane_evidence'], phase='committed')
+        else:
+            if head != pre:
+                raise StateError('task HEAD moved during the integration; preserve the journal for review')
+            if not clean(worktree) or in_progress(worktree):
+                restore_task_worktree(worktree, pre)  # An interrupted pick; the intent proves it was clean.
+            result = subprocess.run(['git', *merge_options(path, plan), 'cherry-pick', '--no-commit', commit],
+                                    cwd=worktree, capture_output=True, text=True)
+            if result.returncode or git_output(worktree, 'ls-files', '--unmerged'):
+                detail = (result.stderr.strip() or result.stdout.strip())[-2000:]
+                raise IntegrationFailed(f'cherry-pick of {commit} conflicts with the task branch: {detail}')
+            intent.update(tree=git_output(worktree, 'write-tree'), evidence=[], phase='picked')
+        save(path, state)
+    if intent['phase'] == 'picked':
+        def unchanged() -> bool:
+            return (git_output(worktree, 'rev-parse', 'HEAD') == pre and staged_only(worktree)
+                    and git_output(worktree, 'write-tree') == intent['tree'] and not in_progress(worktree))
+        if not unchanged():
+            raise StateError('the picked index drifted from the journaled tree; preserve the journal for review')
+        intent['evidence'] = []
+        for argv in group.verify:
+            check = verification(argv, worktree)
+            intent['evidence'].append(check)
+            save(path, state)
+            if path.read_text(encoding='utf-8') != plan.content:
+                raise StateError('plan changed during integration verification; preserve the journal')
+            if not unchanged():
+                raise IntegrationFailed('integration verification mutated the task worktree')
+            if check['exit_code'] != 0:
+                raise IntegrationFailed(f'integration verification failed for {argv}: {check.get("stderr", "")}')
+        intent['phase'] = 'verified'
+        save(path, state)
+    if intent['phase'] == 'verified':
+        if not successful_evidence(group.verify, intent['evidence']):
+            raise StateError('integration commit requires the journaled successful Verify evidence')
+        message, tree = group_message(group), str(intent['tree'])
+        head = git_output(worktree, 'rev-parse', 'HEAD')
+        if head == pre and tree == git_output(worktree, 'rev-parse', f'{pre}^{{tree}}'):
+            intent['result'] = 'no-change'  # The task branch already holds this lane's change.
+        else:
+            if head == pre:
+                if git_output(worktree, 'write-tree') != tree or not staged_only(worktree):
+                    raise StateError('the picked index drifted from the journaled tree; preserve the journal for review')
+                result = subprocess.run(['git', 'commit', '--quiet', '-m', message], cwd=worktree, capture_output=True, text=True)
+                if result.returncode:
+                    detail = (result.stderr.strip() or result.stdout.strip())[-2000:]
+                    raise IntegrationFailed(f'integration commit refused: {detail}')
+                head = git_output(worktree, 'rev-parse', 'HEAD')
+            facts = commit_facts(worktree, head)
+            if (facts.parent, facts.tree, facts.message) != (pre, tree, message):
+                raise IntegrationFailed('the integration commit differs from the verified tree or group message')
+            if not clean(worktree):
+                raise IntegrationFailed('a commit hook changed the task worktree during integration')
+            intent['result'] = head
+        intent['phase'] = 'committed'
+        save(path, state)
+    if intent['phase'] == 'committed':
+        result = str(intent['result'])
+        if git_output(worktree, 'rev-parse', 'HEAD') != (pre if result == 'no-change' else result):
+            raise StateError('task HEAD differs from the journaled integration; preserve the journal for review')
+        outcomes = {str(r['task_id']): str(r['outcome']) for r in intent['records']}
+        content = mark_group_integrated(plan, group.id, outcomes, intent['evidence'], outcome=result)
+        intent['checkpoint'] = content
+        state.pending_digest = hashlib.sha256(content.encode()).hexdigest()
+        intent['phase'] = 'checkpointing'
+        save(path, state)
+
+
+def integrate_checkpoint(path: Path, context: GitContext, plan: Plan, state: Execution, worktree: Path,
+                         group_id: str, entry: dict[str, object]) -> None:
+    """Check the group in Markdown, remove the lane, then record the integration; resumable throughout."""
+    intent = entry['integration']
+    assert isinstance(intent, dict) and intent['phase'] == 'checkpointing'
+    checkpoint = str(intent['checkpoint'])
+    if hashlib.sha256(checkpoint.encode()).hexdigest() != state.pending_digest:
+        raise StateError('integration checkpoint differs from its journaled digest')
+    result = str(intent['result'])
+    end = git_output(worktree, 'rev-parse', 'HEAD')
+    if end != (str(intent['head']) if result == 'no-change' else result):
+        raise StateError('task HEAD differs from the journaled integration; preserve the journal for review')
+    if plan.digest == state.pending_digest:
+        updated = plan
+    else:
+        outcomes = {str(r['task_id']): str(r['outcome']) for r in intent['records']}
+        if mark_group_integrated(plan, group_id, outcomes, intent['evidence'], outcome=result) != checkpoint:
+            raise StateError('integration checkpoint content drift')
+        updated = replace_plan(path, context, plan, checkpoint)
+    remove_lane(path, worktree, group_id, Path(str(entry['path'])), updated.lane_links)
+    group = updated.group(group_id)
+    assert group is not None
+    state.records.extend(intent['records'])
+    state.group_records.append({
+        'group_id': group_id, 'assignment': entry['assignment'], 'start_head': intent['head'], 'end_head': end,
+        'task_ids': group.task_ids, 'accepted': True, 'evidence': intent['evidence'],
+        'wip_head': intent['wip_head'], 'tree': git_output(worktree, 'rev-parse', 'HEAD^{tree}'), 'commit': result,
+        'base': intent['base'], 'lane_commit': intent['commit'], 'mode': intent['mode'], 'attempt': entry['attempt']})
+    hint = state.requeued.pop(group_id, None)
+    if hint is not None:
+        if hint.get('ref'):
+            sync_git(worktree, 'update-ref', '-d', str(hint['ref']))
+        state.group_records[-1]['requeued'] = hint
+    state.integration_order.append(group_id)
+    del state.lanes[group_id]
+    state.plan_digest = updated.digest
+    state.pending_digest = None
+    save(path, state)
+    LOGGER.info('integrated %s as %s (%s)', group_id, result, intent['mode'])
+
+
+class LaneRequeued(StateError):
+    """A lane was removed and its group requeued as exclusive; `requeued` holds the hint."""
+
+    def __init__(self, group_id: str, requeued: dict[str, object]) -> None:
+        self.group_id, self.requeued = group_id, requeued
+        where = f'hint {requeued["ref"]} ({requeued["hint"]})' if requeued.get('ref') else 'no lane commit to keep'
+        super().__init__(f'requeued {group_id} as exclusive after: {requeued["reason"]}; {where}')
+
+
+def hint_ref(slug: str, group_id: str, attempt: int) -> str:
+    return f'refs/task-workflow/{slug}/{group_id}/attempt-{attempt}'
+
+
+def requeue_steps(path: Path, plan: Plan, state: Execution, worktree: Path, group_id: str, entry: dict[str, object]) -> None:
+    """Keep the hint ref, remove the lane, then record the group as requeued; each step repeats safely."""
+    requeue = entry['requeue']
+    assert isinstance(requeue, dict)
+    if requeue['ref']:
+        sync_git(worktree, 'update-ref', str(requeue['ref']), str(requeue['hint']))
+    remove_lane(path, worktree, group_id, Path(str(entry['path'])), plan.lane_links)
+    state.requeued[group_id] = {'hint': requeue['hint'], 'ref': requeue['ref'], 'attempt': entry['attempt'],
+                                'reason': requeue['reason']}
+    del state.lanes[group_id]
+    save(path, state)
+    LOGGER.warning('requeued %s as exclusive: %s', group_id, requeue['reason'])
+
+
+def requeue_lane(path: Path, plan: Plan, state: Execution, worktree: Path, group_id: str,
+                 entry: dict[str, object], hint: str | None, reason: str) -> None:
+    """Journal the requeue intent, then run it; a group is requeued at most once."""
+    if group_id in state.requeued:
+        raise StateError(f'group {group_id} was already requeued once; resume its lane with a fresh worker, '
+                         'or add a fix-up child to it with revise')
+    entry['status'] = 'requeueing'
+    entry['requeue'] = {'hint': hint, 'ref': hint_ref(path.stem, group_id, int(entry['attempt'])) if hint else None,
+                        'reason': reason}
+    save(path, state)
+    requeue_steps(path, plan, state, worktree, group_id, entry)
+
+
+def abandoned_hint(path: Path, worktree: Path, group_id: str, entry: dict[str, object]) -> str | None:
+    """The newest commit an abandoned lane made beyond its base, from the lane or its journal."""
+    lane, base = Path(str(entry['path'])), str(entry['base'])
+    candidates: list[str] = []
+    if lane.resolve() in worktree_entries(worktree) and lane.is_dir():
+        result = subprocess.run(['git', 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], cwd=lane, capture_output=True, text=True)
+        if result.returncode == 0:
+            candidates.append(result.stdout.strip())
+    if lane_state_path(path, group_id).exists():
+        try:
+            journal = load_lane(path, group_id)
+        except StateError as exc:
+            LOGGER.warning('ignoring the unreadable journal of abandoned lane %s: %s', group_id, exc)
+        else:
+            group = journal.active_group
+            candidates += [c for c in (group.commit if group else None, group.wip_head if group else None) if c]
+            candidates += [str(r['end_head']) for r in reversed(journal.records) if isinstance(r.get('end_head'), str)]
+    for commit in candidates:
+        if commit != 'no-change' and commit != base and subprocess.run(
+                ['git', 'cat-file', '-e', f'{commit}^{{commit}}'], cwd=worktree, capture_output=True).returncode == 0:
+            return commit
+    return None
+
+
+def lane_requeue(slug: str, group_id: str, assignment: str) -> dict[str, object]:
+    """Discard an abandoned lane after its worker stopped, keeping any lane commit under a hint ref."""
+    path, context = resolve_plan(slug)
+    group_id = lane_group_name(group_id)
+    with plan_lock(path), lane_lock(path, group_id):
+        plan = read_plan(path, context, runtime=True)
+        state = load(path)
+        entry = state.lanes.get(group_id)
+        if state.group_protocol != 3 or entry is None or entry['assignment'] != assignment:
+            raise StateError('wrong or stale lane assignment; use the token lane-dispatch returned')
+        if entry['status'] == 'requeueing':
+            worktree = check_identity(state, context)
+            if state.phase != 'ready' or state.pending_digest or plan.digest != state.plan_digest:
+                raise StateError('unresolved transaction or plan drift; preserve the lane journals')
+            requeue_steps(path, plan, state, worktree, group_id, entry)
+        elif entry['status'] == 'integrating':
+            raise StateError(f'lane {group_id} is integrating; resume lane-integrate, which requeues failed integrations itself')
+        else:
+            worktree = lane_coordinator(context, plan, state)
+            hint = abandoned_hint(path, worktree, group_id, entry)
+            requeue_lane(path, plan, state, worktree, group_id, entry, hint, 'abandoned lane discarded by lane-requeue')
+        return {'group_id': group_id, **state.requeued[group_id]}
+
+
+def lane_integrate(slug: str, group_id: str, assignment: str) -> Execution:
+    """Land one verified lane on the task branch: fast-forward, or cherry-pick, re-Verify and commit.
+
+    The intent is journaled before HEAD moves; a repeat resumes it. Only a landed
+    commit checks the group in Markdown, appends the records and removes the lane.
+    """
+    path, context = resolve_plan(slug)
+    group_id = lane_group_name(group_id)
+    with plan_lock(path), lane_lock(path, group_id):
+        plan = read_plan(path, context, runtime=True)
+        state = load(path)
+        entry = state.lanes.get(group_id)
+        if state.group_protocol != 3 or entry is None or entry['assignment'] != assignment:
+            raise StateError('wrong or stale lane assignment; use the token lane-dispatch returned')
+        if entry['status'] == 'dispatched':
+            busy_lane(state, 'integrate', group_id)
+            worktree = lane_coordinator(context, plan, state)
+            intent = integration_intent(path, context, plan, state, worktree, group_id, assignment)
+            entry['status'], entry['integration'] = 'integrating', intent
+            # Journal the intent before HEAD moves.
+            save(path, state)
+        elif entry['status'] == 'integrating':
+            worktree = check_identity(state, context)
+            pending = state.pending_digest
+            if state.phase != 'ready' or state.active or state.active_group or plan.digest not in {state.plan_digest, pending}:
+                raise StateError('unresolved transaction or plan drift; preserve the lane journals')
+            if pending is not None and entry['integration'].get('phase') != 'checkpointing':
+                raise StateError('another transaction is pending; preserve the lane journals')
+        else:
+            raise StateError(f'lane {group_id} is still being dispatched; repeat lane-dispatch first')
+        group = plan.group(group_id)
+        if group is None:
+            raise StateError(f'lane group {group_id} is missing from the plan')
+        try:
+            integrate_steps(path, context, plan, state, worktree, group, entry)
+        except IntegrationFailed as exc:
+            intent = entry['integration']
+            try:
+                restore_task_worktree(worktree, str(intent['head']))
+            except (StateError, OSError, subprocess.CalledProcessError) as restore:
+                # Keep the intent: a rerun resumes it, meets the same failure and restores again.
+                intent['error'] = f'{exc}; restoring the task worktree failed: {restore}'
+                save(path, state)
+                raise StateError(f'{intent["error"]}; fix the task worktree and rerun lane-integrate') from restore
+            del entry['integration']
+            entry['status'] = 'dispatched'
+            if group_id in state.requeued:
+                save(path, state)
+                raise IntegrationFailed(f'{exc}; {group_id} was already requeued once, so its lane is kept: '
+                                        'add a fix-up child to it with revise') from exc
+            hint = None if intent['commit'] == 'no-change' else str(intent['commit'])
+            requeue_lane(path, plan, state, worktree, group_id, entry, hint, str(exc))
+            raise LaneRequeued(group_id, state.requeued[group_id]) from exc
+        except (StateError, OSError, PlanFileError, subprocess.CalledProcessError) as exc:
+            # Anything else keeps the intent for a resuming lane-integrate.
+            entry['integration']['error'] = str(exc)
+            save(path, state)
+            raise
+        finally:
+            (lane_state_dir(path) / 'merge.gitattributes').unlink(missing_ok=True)
+        try:
+            integrate_checkpoint(path, context, plan, state, worktree, group_id, entry)
+        except (StateError, OSError, PlanFileError, subprocess.CalledProcessError) as exc:
+            if group_id in state.lanes:
+                entry['integration']['error'] = str(exc)
+                save(path, state)
+            raise
+        return state
+
+
 def added_tasks(previous: Plan, proposed: Plan, state: Execution) -> set[str]:
     """Return new task IDs; each must be pending and follow every completed or active task."""
     known = [t.id for t in previous.tasks]
@@ -1248,13 +1661,83 @@ def message_only(previous: Plan, proposed: Plan, group_id: str) -> bool:
     return shape(previous) == shape(proposed)
 
 
+def task_fields(task: Task) -> dict[str, object]:
+    return {k: v for k, v in asdict(task).items() if k not in {'line', 'end'}}
+
+
+def lane_revision(previous: Plan, proposed: Plan, state: Execution, lanes: dict[str, LaneState]) -> set[str]:
+    """Protocol 3: return added child IDs; groups with a lane only gain trailing fix-up children."""
+    known = [t.id for t in previous.tasks]
+    if [t.id for t in proposed.tasks if t.id in set(known)] != known:
+        raise StateError('revision must preserve stable task IDs and order')
+    added = {t.id for t in proposed.tasks if t.id not in set(known)}
+    for task in proposed.tasks:
+        if task.id not in added:
+            continue
+        group = proposed.group(task.group_id)
+        assert group is not None
+        existing = [i for i in group.task_ids if i not in added]
+        if task.completed or group.task_ids[:len(existing)] != existing:
+            raise StateError(f'added task {task.id} must be pending and follow the existing children of its group')
+    if state.lanes and (proposed.parallel, proposed.lane_links, proposed.merge_json) != (
+            previous.parallel, previous.lane_links, previous.merge_json):
+        raise StateError('Parallel, Lane links and Merge json cannot change while lanes are in flight')
+    old_tasks = {t.id: t for t in previous.tasks}
+    new_tasks = {t.id: t for t in proposed.tasks}
+    for group_id, entry in state.lanes.items():
+        if entry['status'] != 'dispatched':
+            raise StateError(f'lane {group_id} is {entry["status"]}; resume it before revising')
+        old, new = previous.group(group_id), proposed.group(group_id)
+        assert old is not None
+        strip = {'line', 'end', 'task_ids'}
+        if new is None or {k: v for k, v in asdict(old).items() if k not in strip} != {
+                k: v for k, v in asdict(new).items() if k not in strip} or any(
+                task_fields(old_tasks[i]) != task_fields(new_tasks[i]) for i in old.task_ids):
+            raise StateError(f'group {group_id} has a lane: revise may only add fix-up children to it '
+                             '(After, Paths, Commit and the other fields stay as dispatched)')
+        phase = lanes[group_id].active_group.phase
+        if set(new.task_ids) & added and phase not in {'assigned', 'released', 'verified'}:
+            raise StateError(f'lane {group_id} is {phase}; finish group-complete before adding a fix-up child')
+    import schedule
+    graph = schedule.conflicts(proposed)
+    for group_id in state.lanes:
+        if clash := sorted(graph.get(group_id, set()) & set(state.lanes)):
+            raise StateError(f'revision makes in-flight lane {group_id} conflict with {", ".join(clash)}')
+    return added
+
+
+def revise_lanes(path: Path, plan: Plan, state: Execution) -> None:
+    """Re-record each lane's group digest; reopen a released or verified lane that gained a child.
+
+    Called under the plan lock and every lane lock; each step repeats safely when a revision resumes.
+    """
+    for group_id, entry in state.lanes.items():
+        lane = load_lane(path, group_id)
+        group = plan.group(group_id)
+        active = lane.active_group
+        assert group is not None and active is not None
+        if active.phase in {'released', 'verified'} and [r.get('task_id') for r in lane.records] != group.task_ids:
+            worktree = Path(str(entry['path']))
+            if active.phase == 'verified' and git_output(worktree, 'rev-parse', 'HEAD') != active.wip_head:
+                # The index keeps the squashed tree, which is the WIP tree: the WIP chain is back.
+                sync_git(worktree, 'reset', '--quiet', '--soft', str(active.wip_head))
+            LOGGER.info('reopening lane %s for added children', group_id)
+            lane.active_group = ActiveGroup(group_id, lane.assignment, lane.base)
+        lane.digest = entry['digest'] = group_digest(plan, group_id)
+        save_lane(path, lane)
+
+
 def revise(slug: str, content_path: Path | None) -> Execution:
     """Record an approved pending-task decision without losing runtime evidence."""
     path, context = resolve_plan(slug)
-    with plan_lock(path):
+    with plan_lock(path), ExitStack() as lane_locks:
         previous = read_plan(path, context, runtime=True)
         state = load(path)
         check_identity(state, context)
+        # Lock order: the plan lock first, then every lane lock, never the reverse.
+        for group_id in sorted(state.lanes):
+            lane_locks.enter_context(lane_lock(path, group_id))
+        lanes = {group_id: load_lane(path, group_id) for group_id in state.lanes if state.lanes[group_id]['status'] == 'dispatched'}
         if state.phase == 'revising':
             if state.revision is None or state.pending_digest is None:
                 raise StateError('incomplete revision journal')
@@ -1276,7 +1759,9 @@ def revise(slug: str, content_path: Path | None) -> Execution:
                 raise StateError('revision must preserve worktree identity')
             if proposed.squash != previous.squash:
                 raise StateError('revision cannot switch between squash groups and per-child commits')
-            added = added_tasks(previous, proposed, state)
+            if (proposed.parallel >= 2) != (previous.parallel >= 2):
+                raise StateError('revision cannot switch between Parallel lanes and sequential execution')
+            added = lane_revision(previous, proposed, state, lanes) if state.group_protocol == 3 else added_tasks(previous, proposed, state)
             appended_groups(previous, proposed, added)
             active_group = state.active_group
             reopened = active_group is not None and active_group.phase == 'released' and any(
@@ -1313,6 +1798,8 @@ def revise(slug: str, content_path: Path | None) -> Execution:
             updated = replace_plan(path, context, previous, content)
         else:
             updated = previous
+        if state.group_protocol == 3:
+            revise_lanes(path, updated, state)
         state.plan_digest = updated.digest
         state.phase = 'ready'
         state.pending_digest = None
@@ -1327,17 +1814,17 @@ def build_parser() -> argparse.ArgumentParser:
     sync = sub.add_parser('sync', help='fetch remotes and fast-forward the current worktree before planning')
     sync.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')
     for name in ('start', 'begin', 'complete', 'audit', 'report', 'revise', 'group-next', 'group-begin', 'group-release', 'group-complete',
-                 'lane-status', 'lane-dispatch'):
+                 'lane-status', 'lane-dispatch', 'lane-integrate', 'lane-requeue'):
         p = sub.add_parser(name)
         p.add_argument('slug')
         if name == 'start':
             p.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')
             p.add_argument('--existing', help='explicitly authorized existing faur worktree name')
             p.add_argument('--recover-task-id', help='explicit immutable ID for unacknowledged creation recovery')
-        if name in {'begin', 'complete', 'group-begin', 'group-release', 'group-complete', 'lane-dispatch'}:
+        if name in {'begin', 'complete', 'group-begin', 'group-release', 'group-complete', 'lane-dispatch', 'lane-integrate', 'lane-requeue'}:
             p.add_argument('--group', required=name.startswith(('group-', 'lane-')))
-        if name in {'begin', 'complete', 'group-release', 'group-complete'}:
-            p.add_argument('--assignment', required=name.startswith('group-'))
+        if name in {'begin', 'complete', 'group-release', 'group-complete', 'lane-integrate', 'lane-requeue'}:
+            p.add_argument('--assignment', required=name.startswith(('group-', 'lane-')))
         if name == 'group-complete':
             p.add_argument('--accepted', action='store_true')
         if name == 'revise':
@@ -1366,6 +1853,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.operation in {'lane-status', 'lane-dispatch'}:
             result = lane_status(args.slug) if args.operation == 'lane-status' else lane_dispatch(args.slug, args.group)
             print(json.dumps(result, sort_keys=True))
+            return 0
+        elif args.operation == 'lane-integrate':
+            try:
+                state = lane_integrate(args.slug, args.group, args.assignment)
+            except LaneRequeued as exc:
+                # Exit 3: not integrated, but handled: the group waits to rerun exclusively.
+                LOGGER.warning('%s', exc)
+                print(json.dumps({'group_id': exc.group_id, **exc.requeued}, sort_keys=True))
+                return 3
+        elif args.operation == 'lane-requeue':
+            print(json.dumps(lane_requeue(args.slug, args.group, args.assignment), sort_keys=True))
             return 0
         elif args.operation == 'group-begin':
             state = group_begin(args.slug, args.group)

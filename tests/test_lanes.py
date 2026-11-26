@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,6 +65,56 @@ class LaneFixture(unittest.TestCase):
 
     def common(self) -> str:
         return str(plan_file.git_context(self.repo).common_dir)
+
+    def dispatched(self, *groups: str, text: str | None = None) -> dict[str, dict[str, object]]:
+        with working_directory(self.repo):
+            self.start(text)
+            return {g: workflow.lane_dispatch('example', g) for g in groups}
+
+    def dispatch(self, group_id: str) -> dict[str, object]:
+        with working_directory(self.repo):
+            return workflow.lane_dispatch('example', group_id)
+
+    def child(self, lane: dict[str, object], name: str | None = None,
+              write: Callable[[Path], None] | None = None) -> object:
+        """Run one child inside its lane; name writes a file under the group's directory."""
+        path, group, token = Path(lane['path']), lane['group_id'], lane['assignment']
+        with working_directory(path):
+            workflow.begin('example', group_id=group, assignment=token)
+            if name is not None:
+                target = path / str(group)[0] / name
+                target.parent.mkdir(exist_ok=True)
+                target.write_text(f'{group} {name}\n')
+            if write is not None:
+                write(path)
+            return completion.complete('example', group_id=group, assignment=token)
+
+    def finish(self, lane: dict[str, object]) -> workflow.LaneState:
+        path, group, token = Path(lane['path']), lane['group_id'], lane['assignment']
+        with working_directory(path):
+            workflow.group_release('example', group, token)
+            return workflow.group_complete('example', group, token, accepted=True)
+
+    def verified(self, lane: dict[str, object]) -> workflow.LaneState:
+        """Both children write a file, then the lane verifies and squashes."""
+        self.child(lane, '1.txt')
+        self.child(lane, '2.txt')
+        return self.finish(lane)
+
+    def integrate(self, lane: dict[str, object]) -> workflow.Execution:
+        with working_directory(self.repo):
+            return workflow.lane_integrate('example', str(lane['group_id']), str(lane['assignment']))
+
+    def subjects(self, since: str) -> list[str]:
+        return workflow.git_output(self.repo, 'log', '--format=%s', f'{since}..HEAD').splitlines()
+
+    def assert_lane_gone(self, lane: dict[str, object]) -> None:
+        path = Path(lane['path'])
+        self.assertFalse(path.exists() or path.is_symlink())
+        self.assertFalse((path.parent / f'{path.name}.json').exists())
+        self.assertFalse(workflow.lane_state_path(self.plan, str(lane['group_id'])).exists())
+        self.assertNotIn(path, workflow.worktree_entries(self.repo))
+        self.assertNotIn(lane['group_id'], workflow.load(self.plan).lanes)
 
     def manual_lane(self, group_id: str, assignment: str = 'token') -> Path:
         """A lane made by hand, as dispatch would make it, for resolution tests."""
@@ -217,9 +268,6 @@ class LaneResolutionTests(LaneFixture):
 
 
 class LaneDispatchTests(LaneFixture):
-    def dispatch(self, group_id: str) -> dict[str, object]:
-        return workflow.lane_dispatch('example', group_id)
-
     def status(self) -> dict[str, object]:
         result = subprocess.run([sys.executable, str(SCRIPTS / 'workflow.py'), 'lane-status', 'example'],
                                 cwd=self.repo, capture_output=True, text=True)
@@ -345,28 +393,6 @@ class LaneDispatchTests(LaneFixture):
 
 
 class LaneOperationTests(LaneFixture):
-    def dispatched(self, *groups: str) -> dict[str, dict[str, object]]:
-        with working_directory(self.repo):
-            self.start()
-            return {g: workflow.lane_dispatch('example', g) for g in groups}
-
-    def child(self, lane: dict[str, object], name: str | None = None) -> object:
-        """Run one child inside its lane; name writes a file under the group's directory."""
-        path, group, token = Path(lane['path']), lane['group_id'], lane['assignment']
-        with working_directory(path):
-            workflow.begin('example', group_id=group, assignment=token)
-            if name is not None:
-                target = path / str(group)[0] / name
-                target.parent.mkdir(exist_ok=True)
-                target.write_text(f'{group} {name}\n')
-            return completion.complete('example', group_id=group, assignment=token)
-
-    def finish(self, lane: dict[str, object]) -> workflow.LaneState:
-        path, group, token = Path(lane['path']), lane['group_id'], lane['assignment']
-        with working_directory(path):
-            workflow.group_release('example', group, token)
-            return workflow.group_complete('example', group, token, accepted=True)
-
     def test_two_lanes_interleave_to_verified_commits_without_touching_the_task_branch(self) -> None:
         lanes = self.dispatched('alpha', 'beta')
         base, markdown = self.head(), self.plan.read_text()
@@ -500,6 +526,507 @@ class LaneOperationTests(LaneFixture):
                                 '--assignment', 'wrong'], cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(stale.returncode, 2)
         self.assertIn('stale', stale.stderr)
+
+
+def catalog_plan() -> str:
+    """Two groups add different keys to one Merge json catalog; their other paths are disjoint."""
+    def group(name: str) -> str:
+        return (f'- [ ] Group {name}\n  - Group: {name}\n  - Commit: implement {name}\n  - Verify: {VERIFY}\n'
+                f'  - Done when: the group works.\n  - [ ] Child {name}\n    - Task: {name}-c1\n'
+                f'    - Paths: ["messages/en.json", "{name[0]}/*"]\n    - Done when: the child works.\n')
+    return ('# TODO: catalog fixture\n\nParallel: 2\nMerge json: ["messages/*.json"]\n\n' + CONTEXT
+            + group('alpha') + group('beta'))
+
+
+class LaneIntegrationTests(LaneFixture):
+    def test_a_lane_on_the_current_head_fast_forwards(self) -> None:
+        lane = self.dispatched('alpha')['alpha']
+        base = self.head()
+        verified = self.verified(lane)
+        state = self.integrate(lane)
+        commit = verified.active_group.commit
+        self.assertEqual(self.head(), commit)
+        self.assertEqual(self.subjects(base), ['implement alpha'])
+        self.assertEqual(state.integration_order, ['alpha'])
+        record = state.group_records[-1]
+        self.assertEqual((record['mode'], record['commit'], record['start_head'], record['end_head']),
+                         ('fast-forward', commit, base, commit))
+        self.assertEqual(record['evidence'], verified.active_group.evidence)
+        self.assertEqual([r['task_id'] for r in state.records], ['alpha-c1', 'alpha-c2'])
+        plan = plan_file.read_plan(self.plan, plan_file.git_context(self.repo), runtime=True)
+        group = plan.group('alpha')
+        self.assertTrue(group.completed)
+        self.assertEqual((group.outcome, group.evidence), (commit, record['evidence']))
+        children = [t for t in plan.tasks if t.group_id == 'alpha']
+        self.assertEqual([(t.completed, t.outcome) for t in children],
+                         [(True, r['outcome']) for r in verified.records])
+        self.assertEqual(state.plan_digest, plan.digest)
+        self.assertIsNone(state.pending_digest)
+        self.assert_lane_gone(lane)
+        self.assertTrue(workflow.clean(self.repo))
+
+    def test_a_lane_behind_the_head_is_cherry_picked_reverified_and_committed(self) -> None:
+        lanes = self.dispatched('alpha', 'beta')
+        base = self.head()
+        for lane in lanes.values():
+            self.verified(lane)
+        beta = self.integrate(lanes['beta']).group_records[-1]['commit']
+        state = self.integrate(lanes['alpha'])
+        self.assertEqual(self.subjects(base), ['implement alpha', 'implement beta'])
+        self.assertEqual(workflow.git_output(self.repo, 'rev-parse', 'HEAD^'), beta)
+        self.assertEqual(sorted(workflow.git_output(self.repo, 'show', '--name-only', '--format=', 'HEAD').splitlines()),
+                         ['a/1.txt', 'a/2.txt'])
+        self.assertEqual(state.integration_order, ['beta', 'alpha'])
+        record = state.group_records[-1]
+        self.assertEqual((record['mode'], record['start_head'], record['commit'], record['base']),
+                         ('cherry-pick', beta, self.head(), base))
+        self.assertNotEqual(record['lane_commit'], record['commit'])
+        self.assertEqual(record['evidence'][0]['exit_code'], 0)
+        self.assertEqual([r['task_id'] for r in state.records], ['beta-c1', 'beta-c2', 'alpha-c1', 'alpha-c2'])
+        plan = plan_file.read_plan(self.plan, plan_file.git_context(self.repo), runtime=True)
+        self.assertEqual([g.id for g in plan.groups if g.completed], ['alpha', 'beta'])
+        self.assertEqual(plan.group('alpha').outcome, self.head())
+        for lane in lanes.values():
+            self.assert_lane_gone(lane)
+        # gamma overlapped alpha; it is ready now and lands on top.
+        gamma = self.dispatch('gamma')
+        self.assertEqual(gamma['base'], self.head())
+        for name in ('3.txt', '4.txt'):
+            self.child(gamma, write=lambda path, name=name: (path / 'a' / name).write_text('gamma\n'))
+        self.finish(gamma)
+        self.assertEqual(self.integrate(gamma).group_records[-1]['mode'], 'fast-forward')
+
+    def test_two_lanes_adding_catalog_keys_merge(self) -> None:
+        catalog = self.repo / 'messages' / 'en.json'
+        catalog.parent.mkdir()
+        catalog.write_text(json.dumps({'greeting': 'Hello'}, indent=2) + '\n')
+        run_git('add', '.', cwd=self.repo)
+        run_git('commit', '-qm', 'add catalog', cwd=self.repo)
+        lanes = self.dispatched('alpha', 'beta', text=catalog_plan())
+
+        def add_key(name: str) -> Callable[[Path], None]:
+            def write(path: Path) -> None:
+                target = path / 'messages' / 'en.json'
+                data = json.loads(target.read_text())
+                data[f'{name}.title'] = name.title()
+                target.write_text(json.dumps(data, indent=2) + '\n')
+                (path / name[0]).mkdir()
+                (path / name[0] / 'file.txt').write_text(name)
+            return write
+        for name, lane in lanes.items():
+            self.child(lane, write=add_key(name))
+            self.finish(lane)
+        self.integrate(lanes['alpha'])
+        state = self.integrate(lanes['beta'])
+        self.assertEqual(state.group_records[-1]['mode'], 'cherry-pick')
+        self.assertEqual(json.loads(catalog.read_text()),
+                         {'greeting': 'Hello', 'alpha.title': 'Alpha', 'beta.title': 'Beta'})
+        self.assertEqual(catalog.read_text().count('\n'), 5)
+        # Integration never writes repository configuration or attributes.
+        common = Path(self.common())
+        self.assertFalse((common / 'info' / 'attributes').exists())
+        self.assertNotIn('task-workflow-json', (common / 'config').read_text())
+        self.assertFalse((plan_file.lane_state_dir(self.plan) / 'merge.gitattributes').exists())
+
+    def test_hooks_run_on_the_integration_commit(self) -> None:
+        log = self.root / 'hook.log'
+        hook = Path(self.common()) / 'hooks' / 'pre-commit'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'#!/bin/sh\npwd >> "{log}"\n')
+        hook.chmod(0o755)
+        lanes = self.dispatched('alpha', 'beta')
+        for lane in lanes.values():
+            self.verified(lane)
+        self.integrate(lanes['alpha'])
+        self.assertEqual(sorted(log.read_text().splitlines()), sorted(lane['path'] for lane in lanes.values()))
+        self.integrate(lanes['beta'])
+        self.assertEqual(log.read_text().splitlines()[-1], str(self.repo.resolve()))
+
+    def interrupted(self, crash: Callable[..., object], target: str = 'workflow.subprocess.run') -> dict[str, object]:
+        """Integrate alpha onto a HEAD beta moved, crash once at a step, and return the journaled lane entry."""
+        lanes = self.dispatched('alpha', 'beta')
+        for lane in lanes.values():
+            self.verified(lane)
+        self.integrate(lanes['beta'])
+        self.base = self.head()
+        with patch(target, side_effect=crash), self.assertRaises(KeyboardInterrupt):
+            self.integrate(lanes['alpha'])
+        entry = workflow.load(self.plan).lanes['alpha']
+        self.assertFalse(plan_file.lane_state_dir(self.plan).joinpath('alpha.lock').exists())
+        self.assertFalse(state_io.Path(self.plan.parent / '.state' / 'example.lock').exists())
+        state = self.integrate(lanes['alpha'])
+        self.assertEqual(self.subjects(self.base), ['implement alpha'])
+        self.assertEqual(state.integration_order, ['beta', 'alpha'])
+        self.assertEqual([r['task_id'] for r in state.records], ['beta-c1', 'beta-c2', 'alpha-c1', 'alpha-c2'])
+        self.assertEqual(plan_file.read_plan(self.plan, plan_file.git_context(self.repo)).group('alpha').outcome, self.head())
+        self.assert_lane_gone(lanes['alpha'])
+        self.assertTrue(workflow.clean(self.repo))
+        return entry
+
+    def test_interruption_before_the_commit_resumes(self) -> None:
+        real_run = subprocess.run
+
+        def crash(argv: list[str], **kwargs: object) -> object:
+            if argv[:2] == ['git', 'commit'] and Path.cwd() == self.repo.resolve():
+                raise KeyboardInterrupt
+            return real_run(argv, **kwargs)
+        entry = self.interrupted(crash)
+        self.assertEqual((entry['status'], entry['integration']['phase']), ('integrating', 'verified'))
+
+    def test_interruption_right_after_the_commit_resumes(self) -> None:
+        real_run = subprocess.run
+
+        def crash(argv: list[str], **kwargs: object) -> object:
+            result = real_run(argv, **kwargs)
+            if argv[:2] == ['git', 'commit'] and Path.cwd() == self.repo.resolve():
+                raise KeyboardInterrupt
+            return result
+        entry = self.interrupted(crash)
+        self.assertEqual(entry['integration']['phase'], 'verified')
+
+    def test_interruption_during_the_checkpoint_resumes(self) -> None:
+        entry = self.interrupted(KeyboardInterrupt, 'workflow.remove_lane')
+        self.assertEqual(entry['integration']['phase'], 'checkpointing')
+
+    def test_interruption_during_the_pick_resumes(self) -> None:
+        entry = self.interrupted(KeyboardInterrupt, 'completion.verification')
+        self.assertEqual(entry['integration']['phase'], 'picked')
+
+    def test_integration_refuses_an_unverified_lane_and_a_wrong_token(self) -> None:
+        lane = self.dispatched('alpha')['alpha']
+        self.child(lane, '1.txt')
+        with self.assertRaisesRegex(StateError, 'not verified'):
+            self.integrate(lane)
+        with working_directory(self.repo), self.assertRaisesRegex(StateError, 'stale'):
+            workflow.lane_integrate('example', 'alpha', 'wrong')
+        self.assertEqual(workflow.load(self.plan).lanes['alpha']['status'], 'dispatched')
+
+
+class LaneRequeueTests(LaneFixture):
+    def catalog_lanes(self) -> dict[str, dict[str, object]]:
+        catalog = self.repo / 'messages' / 'en.json'
+        catalog.parent.mkdir()
+        catalog.write_text(json.dumps({'greeting': 'Hello'}, indent=2) + '\n')
+        run_git('add', '.', cwd=self.repo)
+        run_git('commit', '-qm', 'add catalog', cwd=self.repo)
+        return self.dispatched('alpha', 'beta', text=catalog_plan())
+
+    @staticmethod
+    def greet(name: str) -> Callable[[Path], None]:
+        """Both groups change the same catalog key: a conflict the JSON driver cannot merge."""
+        def write(path: Path) -> None:
+            (path / 'messages' / 'en.json').write_text(json.dumps({'greeting': f'Hello {name}'}, indent=2) + '\n')
+        return write
+
+    def assert_requeued(self, group_id: str, lane: dict[str, object], before: str, reason: str) -> dict[str, object]:
+        """The task worktree is back at its HEAD and clean, the lane is gone, and the group waits exclusively."""
+        self.assertEqual(self.head(), before)
+        self.assertTrue(workflow.clean(self.repo))
+        self.assertFalse(workflow.in_progress(self.repo))
+        self.assert_lane_gone(lane)
+        state = workflow.load(self.plan)
+        requeued = state.requeued[group_id]
+        self.assertEqual((requeued['ref'], requeued['attempt']), (f'refs/task-workflow/example/{group_id}/attempt-1', 1))
+        self.assertIn(reason, requeued['reason'])
+        self.assertEqual(workflow.git_output(self.repo, 'rev-parse', requeued['ref']), requeued['hint'])
+        self.assertNotIn(group_id, state.integration_order)
+        with working_directory(self.repo):
+            status = workflow.lane_status('example')
+        self.assertEqual(status['exclusive_pending'], [group_id])
+        return requeued
+
+    def test_a_textual_conflict_requeues_and_the_exclusive_rerun_fast_forwards(self) -> None:
+        lanes = self.catalog_lanes()
+        for name, lane in lanes.items():
+            self.child(lane, write=self.greet(name))
+            self.finish(lane)
+        hint = workflow.load_lane(self.plan, 'beta').active_group.commit
+        self.integrate(lanes['alpha'])
+        before = self.head()
+        with self.assertRaisesRegex(workflow.LaneRequeued, 'requeued beta as exclusive after: cherry-pick .* conflicts'):
+            self.integrate(lanes['beta'])
+        requeued = self.assert_requeued('beta', lanes['beta'], before, 'conflicts')
+        self.assertEqual(requeued['hint'], hint)
+        rerun = self.dispatch('beta')
+        self.assertEqual((rerun['exclusive'], rerun['attempt'], rerun['base'], rerun['hint']['hint']),
+                         (True, 2, before, hint))
+        with working_directory(self.repo), self.assertRaisesRegex(StateError, 'already requeued once'):
+            workflow.lane_requeue('example', 'beta', rerun['assignment'])
+        self.child(rerun, write=self.greet('alpha and beta'))
+        self.finish(rerun)
+        state = self.integrate(rerun)
+        record = state.group_records[-1]
+        self.assertEqual((record['mode'], record['attempt'], record['requeued']['hint']), ('fast-forward', 2, hint))
+        self.assertEqual(state.requeued, {})
+        self.assertEqual(workflow.git_output(self.repo, 'for-each-ref', 'refs/task-workflow'), '')
+        self.assertEqual(json.loads((self.repo / 'messages' / 'en.json').read_text()), {'greeting': 'Hello alpha and beta'})
+
+    def test_a_failed_reverify_requeues(self) -> None:
+        verify = json.dumps([sys.executable, '-c', 'import os, sys; sys.exit(os.path.exists("b"))'])
+        text = parallel_plan().replace(f'  - Verify: {VERIFY}\n', f'  - Verify: {verify}\n', 1)
+        lanes = self.dispatched('alpha', 'beta', text=text)
+        for lane in lanes.values():
+            self.verified(lane)
+        self.integrate(lanes['beta'])
+        before = self.head()
+        with self.assertRaisesRegex(workflow.LaneRequeued, 'integration verification failed'):
+            self.integrate(lanes['alpha'])
+        self.assert_requeued('alpha', lanes['alpha'], before, 'verification failed')
+
+    def test_a_refused_integration_commit_requeues_from_the_cli(self) -> None:
+        hook = Path(self.common()) / 'hooks' / 'pre-commit'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'#!/bin/sh\n[ "$(pwd)" != "{self.repo.resolve()}" ] || {{ echo refused by hook >&2; exit 1; }}\n')
+        hook.chmod(0o755)
+        lanes = self.dispatched('alpha', 'beta')
+        for lane in lanes.values():
+            self.verified(lane)
+        self.integrate(lanes['alpha'])
+        before = self.head()
+        result = subprocess.run([sys.executable, str(SCRIPTS / 'workflow.py'), 'lane-integrate', 'example', '--group', 'beta',
+                                 '--assignment', str(lanes['beta']['assignment'])], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('refused by hook', result.stderr)
+        self.assertEqual(json.loads(result.stdout)['group_id'], 'beta')
+        self.assert_requeued('beta', lanes['beta'], before, 'integration commit refused')
+        rerun = self.dispatch('beta')
+        self.verified(rerun)
+        self.assertEqual(self.integrate(rerun).group_records[-1]['mode'], 'fast-forward')
+
+    def test_an_abandoned_lane_is_requeued_with_its_last_commit(self) -> None:
+        lanes = self.dispatched('alpha', 'beta')
+        self.child(lanes['alpha'], '1.txt')
+        wip = self.head(Path(lanes['alpha']['path']))
+        (Path(lanes['alpha']['path']) / 'a' / 'stray.txt').write_text('unfinished\n')
+        before = self.head()
+        with working_directory(Path(lanes['alpha']['path'])), self.assertRaisesRegex(StateError, 'run this command from'):
+            workflow.lane_requeue('example', 'alpha', lanes['alpha']['assignment'])
+        result = subprocess.run([sys.executable, str(SCRIPTS / 'workflow.py'), 'lane-requeue', 'example', '--group', 'alpha',
+                                 '--assignment', str(lanes['alpha']['assignment'])], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['hint'], wip)
+        self.assert_requeued('alpha', lanes['alpha'], before, 'abandoned')
+        with working_directory(self.repo):
+            requeued = workflow.lane_requeue('example', 'beta', lanes['beta']['assignment'])
+        self.assertEqual((requeued['hint'], requeued['ref']), (None, None))
+        self.assertEqual(workflow.load(self.plan).lanes, {})
+
+    def test_an_interrupted_requeue_resumes(self) -> None:
+        lanes = self.dispatched('alpha')
+        self.child(lanes['alpha'], '1.txt')
+        with working_directory(self.repo):
+            with patch('workflow.remove_lane', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                workflow.lane_requeue('example', 'alpha', lanes['alpha']['assignment'])
+            self.assertEqual(workflow.load(self.plan).lanes['alpha']['status'], 'requeueing')
+            with self.assertRaisesRegex(StateError, 'resume it with lane-requeue'):
+                workflow.lane_dispatch('example', 'alpha')
+            workflow.lane_requeue('example', 'alpha', lanes['alpha']['assignment'])
+        self.assert_requeued('alpha', lanes['alpha'], self.head(), 'abandoned')
+
+
+    def test_a_failed_restore_is_journaled_and_the_rerun_requeues(self) -> None:
+        verify = json.dumps([sys.executable, '-c', 'import os, sys; sys.exit(os.path.exists("b"))'])
+        text = parallel_plan().replace(f'  - Verify: {VERIFY}\n', f'  - Verify: {verify}\n', 1)
+        lanes = self.dispatched('alpha', 'beta', text=text)
+        for lane in lanes.values():
+            self.verified(lane)
+        self.integrate(lanes['beta'])
+        before = self.head()
+        real_sync = workflow.sync_git
+
+        def stuck(path: Path, *args: str) -> str:
+            if args[:1] == ('reset',):
+                raise StateError('reset blocked')
+            return real_sync(path, *args)
+        with patch('workflow.sync_git', side_effect=stuck), \
+                self.assertRaisesRegex(StateError, 'restoring the task worktree failed: reset blocked'):
+            self.integrate(lanes['alpha'])
+        entry = workflow.load(self.plan).lanes['alpha']
+        self.assertEqual((entry['status'], entry['integration']['phase']), ('integrating', 'picked'))
+        self.assertIn('integration verification failed', entry['integration']['error'])
+        self.assertIn('restoring the task worktree failed: reset blocked', entry['integration']['error'])
+        self.assertEqual(workflow.load(self.plan).requeued, {})
+        with self.assertRaisesRegex(workflow.LaneRequeued, 'integration verification failed'):
+            self.integrate(lanes['alpha'])
+        self.assert_requeued('alpha', lanes['alpha'], before, 'verification failed')
+
+class LaneExclusivityTests(LaneFixture):
+    def lanes(self) -> dict[str, dict[str, object]]:
+        """alpha, beta and delta verified in three lanes; epsilon waits for a slot."""
+        text = parallel_plan(parallel=4) + lane_group('epsilon', 'e/*')
+        lanes = self.dispatched('alpha', 'beta', 'delta', text=text)
+        for lane in lanes.values():
+            self.verified(lane)
+        return lanes
+
+    def status(self) -> tuple[dict[str, object], str]:
+        result = subprocess.run([sys.executable, str(SCRIPTS / 'workflow.py'), 'lane-status', 'example'],
+                                cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout), result.stdout
+
+    def test_an_interrupted_integration_blocks_other_integrations_and_dispatch(self) -> None:
+        lanes = self.lanes()
+        self.integrate(lanes['beta'])
+        with patch('workflow.remove_lane', side_effect=StateError('disk on fire')), \
+                self.assertRaisesRegex(StateError, 'disk on fire'):
+            self.integrate(lanes['alpha'])
+        before, journal = self.head(), self.plan.with_name('.state').joinpath('example.json').read_text()
+        with self.assertRaisesRegex(StateError, 'cannot integrate delta while lane alpha is integrating; '
+                                                'resume it first with lane-integrate --group alpha'):
+            self.integrate(lanes['delta'])
+        with self.assertRaisesRegex(StateError, 'cannot dispatch epsilon while lane alpha is integrating; '
+                                                'resume it first with lane-integrate --group alpha'):
+            self.dispatch('epsilon')
+        result = subprocess.run([sys.executable, str(SCRIPTS / 'workflow.py'), 'lane-dispatch', 'example', '--group', 'delta'],
+                                cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('while lane alpha is integrating', result.stderr)
+        self.assertEqual((self.head(), self.plan.with_name('.state').joinpath('example.json').read_text()), (before, journal))
+        status, raw = self.status()
+        self.assertEqual(status['lanes']['alpha']['integration'],
+                         {'phase': 'checkpointing', 'mode': 'cherry-pick', 'error': 'disk on fire'})
+        self.assertEqual(status['lanes']['alpha']['status'], 'integrating')
+        self.assertNotIn('# TODO: lanes fixture', raw)
+        self.assertNotIn('records', status['lanes']['alpha']['integration'])
+        self.assertNotIn('integration', status['lanes']['delta'])
+        self.assertEqual(self.integrate(lanes['alpha']).integration_order, ['beta', 'alpha'])
+        self.assertEqual(self.integrate(lanes['delta']).integration_order, ['beta', 'alpha', 'delta'])
+        self.assertEqual(self.dispatch('epsilon')['status'], 'dispatched')
+
+    def test_an_interrupted_requeue_blocks_other_integrations_and_dispatch(self) -> None:
+        lanes = self.lanes()
+        with working_directory(self.repo):
+            with patch('workflow.remove_lane', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                workflow.lane_requeue('example', 'alpha', lanes['alpha']['assignment'])
+        message = 'while lane alpha is requeueing; resume it first with lane-requeue --group alpha'
+        with self.assertRaisesRegex(StateError, f'cannot integrate beta {message}'):
+            self.integrate(lanes['beta'])
+        with self.assertRaisesRegex(StateError, f'cannot dispatch epsilon {message}'):
+            self.dispatch('epsilon')
+        self.assertEqual(workflow.load(self.plan).lanes['beta']['status'], 'dispatched')
+        with working_directory(self.repo):
+            workflow.lane_requeue('example', 'alpha', lanes['alpha']['assignment'])
+        self.assertEqual(self.integrate(lanes['beta']).integration_order, ['beta'])
+
+
+def three_groups() -> str:
+    return '# TODO: three lanes\n\nParallel: 2\n\n' + CONTEXT + lane_group('alpha', 'a/*') + lane_group('beta', 'b/*') + lane_group('delta', 'd/*')
+
+
+class ProtocolThreeAuditTests(LaneFixture):
+    def run_all(self) -> workflow.Execution:
+        """alpha and beta run together; beta integrates first, then alpha, then delta."""
+        lanes = self.dispatched('alpha', 'beta', text=three_groups())
+        for lane in lanes.values():
+            self.verified(lane)
+        self.integrate(lanes['beta'])
+        self.integrate(lanes['alpha'])
+        delta = self.dispatch('delta')
+        self.verified(delta)
+        return self.integrate(delta)
+
+    def audit(self) -> object:
+        with working_directory(self.repo):
+            return completion.audit('example')
+
+    def revise(self, text: str) -> workflow.Execution:
+        draft = self.root / 'revision.md'
+        draft.write_text(text)
+        with working_directory(self.repo):
+            return workflow.revise('example', draft)
+
+    def test_out_of_plan_order_integration_audits_clean_and_reports(self) -> None:
+        state = self.run_all()
+        self.assertEqual(state.integration_order, ['beta', 'alpha', 'delta'])
+        self.assertEqual(self.audit().integration_order, ['beta', 'alpha', 'delta'])
+        self.assertFalse(workflow.lane_path(self.common(), 'example', 'alpha').parent.exists())
+        with working_directory(self.repo):
+            facts = json.loads(completion.report('example'))
+            summary = completion.report('example', markdown=True)
+        self.assertEqual((facts['lanes'], facts['requeued'], facts['integration_order']), ({}, {}, ['beta', 'alpha', 'delta']))
+        self.assertIn('Integration order: beta, alpha, delta.', summary)
+        # Tampering with the integration record breaks the chain.
+        saved = json.loads(workflow.state_path(self.plan).read_text())
+        saved['group_records'][1]['start_head'] = saved['start_head']
+        workflow.state_path(self.plan).write_text(json.dumps(saved))
+        with self.assertRaisesRegex(StateError, 'does not start where the previous one ended'):
+            self.audit()
+
+    def test_report_lists_in_flight_lanes_and_requeued_groups(self) -> None:
+        lanes = self.dispatched('alpha', 'beta', text=three_groups())
+        self.child(lanes['alpha'], '1.txt')
+        with working_directory(self.repo):
+            workflow.lane_requeue('example', 'alpha', lanes['alpha']['assignment'])
+            facts = json.loads(completion.report('example'))
+            summary = completion.report('example', markdown=True)
+        self.assertEqual(list(facts['lanes']), ['beta'])
+        self.assertEqual(facts['lanes']['beta']['status'], 'dispatched')
+        self.assertEqual(list(facts['requeued']), ['alpha'])
+        self.assertIn('Lanes in flight: beta (dispatched). Requeued: alpha. Integration order: none.', summary)
+
+    def test_audit_refuses_a_leftover_lane_and_hint_ref(self) -> None:
+        self.run_all()
+        lane = self.manual_lane('alpha')
+        with self.assertRaisesRegex(StateError, 'leftover lane directories.*alpha.*leftover lane registrations'):
+            self.audit()
+        workflow.remove_lane(self.plan, self.repo, 'alpha', lane, [])
+        self.audit()
+        run_git('update-ref', 'refs/task-workflow/example/beta/attempt-1', 'HEAD', cwd=self.repo)
+        with self.assertRaisesRegex(StateError, 'leftover hint refs: refs/task-workflow/example/beta/attempt-1'):
+            self.audit()
+
+    def test_a_fix_up_child_reopens_a_verified_lane(self) -> None:
+        lanes = self.dispatched('alpha', 'beta', text=three_groups())
+        alpha, beta = lanes['alpha'], lanes['beta']
+        verified = self.verified(alpha)
+        self.child(beta, '1.txt')
+        fix = ('  - [ ] Fix alpha\n    - Task: alpha-c3\n    - Paths: ["a/*"]\n    - Done when: the fix works.\n'
+               '- [ ] Group beta\n')
+        text = self.plan.read_text().replace('- [ ] Group beta\n', fix, 1)
+        text = text.replace('Use plain text files.', 'Use plain text files.\n\n### Execution decisions\n\n- alpha: fix. Reason: test.')
+        self.revise(text)
+        lane = workflow.load_lane(self.plan, 'alpha')
+        self.assertEqual((lane.active_group.phase, lane.active_group.assignment), ('assigned', alpha['assignment']))
+        self.assertEqual(self.head(Path(alpha['path'])), verified.active_group.wip_head)
+        self.assertTrue(workflow.clean(Path(alpha['path'])))
+        self.child(alpha, '3.txt')
+        self.finish(alpha)
+        # The Context change re-recorded beta's digest, so its worker carries on.
+        self.child(beta, '2.txt')
+        self.finish(beta)
+        self.integrate(alpha)
+        self.integrate(beta)
+        delta = self.dispatch('delta')
+        self.verified(delta)
+        self.integrate(delta)
+        state = self.audit()
+        self.assertEqual([r['task_id'] for r in state.records][:3], ['alpha-c1', 'alpha-c2', 'alpha-c3'])
+
+    def test_revisions_that_change_a_laned_group_or_the_lane_fields_are_refused(self) -> None:
+        lanes = self.dispatched('alpha', 'delta', text=three_groups())
+        text = self.plan.read_text()
+        before = self.plan.read_text()
+        cases = [
+            (text.replace('["a/*"]', '["a/**"]', 1), 'group alpha has a lane'),
+            (text.replace('Commit: implement alpha', 'Commit: implement alpha well'), 'group alpha has a lane'),
+            (text.replace('Parallel: 2', 'Parallel: 3'), 'cannot change while lanes are in flight'),
+            (text.replace('Parallel: 2\n', ''), 'cannot switch between Parallel lanes'),
+            (text.replace('- [ ] Group beta\n', '  - [ ] Fix alpha\n    - Task: alpha-c3\n    - Paths: ["d/x"]\n'
+                          '    - Done when: it works.\n- [ ] Group beta\n'), 'in-flight lane alpha conflict with delta'),
+            (text.replace('- [ ] Group beta\n', '  - [ ] Fix alpha\n    - Task: alpha-c3\n    - Paths: ["a/*"]\n'
+                          '    - Done when: it works.\n- [ ] Group beta\n').replace(
+                '  - [ ] Child alpha/2\n', '  - [ ] Early\n    - Task: alpha-c0\n    - Paths: ["a/*"]\n'
+                '    - Done when: it works.\n  - [ ] Child alpha/2\n'), 'follow the existing children'),
+        ]
+        for revision, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(StateError, message):
+                self.revise(revision)
+        self.assertEqual(self.plan.read_text(), before)
+        # A pending group without a lane may still change its Paths.
+        self.revise(text.replace('["b/*"]', '["b/**"]', 1))
+        self.verified(lanes['alpha'])
+        self.integrate(lanes['alpha'])
 
 
 if __name__ == '__main__':

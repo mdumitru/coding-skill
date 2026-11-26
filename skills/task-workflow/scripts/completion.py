@@ -11,10 +11,10 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from plan_file import (Group, Plan, Task, commit_message, group_message, message_error, squash_child,
+from plan_file import (Group, Plan, Task, commit_message, group_message, lane_state_dir, message_error, squash_child,
                        successful_evidence, git_output, mark_complete, read_plan, replace_plan, resolve_plan)
 from policy import forbidden_path, org_repo, subject_error
-from state_io import StateError, plan_lock
+from state_io import StateError, plan_lanes_dir, plan_lock
 
 
 @dataclass(frozen=True)
@@ -515,9 +515,78 @@ def runtime_in_progress(worktree: Path) -> bool:
     return runtime.in_progress(worktree)
 
 
+def validate_integrations(worktree: Path, plan: Plan, state: object) -> None:
+    """Protocol 3: groups land in integration order on one chain from the execution start to HEAD.
+
+    Each group's child records form its lane's WIP chain, from the lane base to
+    the WIP head; like squashed children they are not ancestors of HEAD.
+    """
+    import workflow as runtime
+    assert isinstance(state, runtime.Execution)
+    order = state.integration_order
+    if [r.get('group_id') for r in state.group_records] != order:
+        raise StateError('group integration records differ from the integration order')
+    if {g.id for g in plan.groups if g.completed} != set(order):
+        raise StateError('checked groups differ from the integrated groups')
+    groups = [plan.group(group_id) for group_id in order]
+    if [r.get('task_id') for r in state.records] != [t for g in groups if g for t in g.task_ids]:
+        raise StateError('task completion records missing or out of integration order')
+    if not isinstance(state.start_head, str):
+        raise StateError('parallel execution lacks its start HEAD')
+    tasks = {t.id: t for t in plan.tasks}
+    children = iter(state.records)
+    previous = state.start_head
+    for group, record in zip(groups, state.group_records):
+        assert group is not None
+        chain = record.get('base')
+        for task_id in group.task_ids:
+            child, task = next(children), tasks[task_id]
+            record_valid(worktree, task, child, squashed=True)
+            if task.outcome != child.get('outcome') or task.evidence != child.get('evidence'):
+                raise StateError('Markdown completion evidence differs from execution state')
+            if child.get('start_head') != chain:
+                raise StateError(f'group {group.id} lane child chain is not contiguous')
+            chain = child.get('end_head')
+        if chain != record.get('wip_head'):
+            raise StateError(f'group {group.id} squash does not cover its WIP chain')
+        if record.get('start_head') != previous:
+            raise StateError(f'group {group.id} integration does not start where the previous one ended')
+        squash_commit_valid(worktree, group, record)
+        previous = str(record.get('end_head'))
+    if previous != git_output(worktree, 'rev-parse', 'HEAD'):
+        raise StateError('unrecorded commits follow the integration chain')
+
+
+def lane_leftovers(path: Path, worktree: Path, state: object) -> list[str]:
+    """Everything a finished parallel execution must not leave behind."""
+    import workflow as runtime
+    assert isinstance(state, runtime.Execution)
+    problems: list[str] = []
+    if state.lanes:
+        problems.append(f'in-flight lanes: {", ".join(sorted(state.lanes))}')
+    if state.requeued:
+        problems.append(f'pending exclusive groups: {", ".join(sorted(state.requeued))}')
+    lanes = plan_lanes_dir(state.common_dir, path.stem)
+    if lanes.is_dir() and (names := sorted(p.name for p in lanes.iterdir())):
+        problems.append(f'leftover lane directories in {lanes}: {", ".join(names)}')
+    registered = sorted(str(p) for p in runtime.worktree_entries(worktree) if p.is_relative_to(lanes))
+    if registered:
+        problems.append(f'leftover lane registrations: {", ".join(registered)}')
+    journals = lane_state_dir(path)
+    if journals.is_dir() and (names := sorted(p.name for p in journals.iterdir())):
+        problems.append(f'leftover lane journals in {journals}: {", ".join(names)}')
+    refs = git_output(worktree, 'for-each-ref', '--format=%(refname)', f'refs/task-workflow/{path.stem}/')
+    if refs:
+        problems.append(f'leftover hint refs: {", ".join(refs.splitlines())}')
+    return problems
+
+
 def validate_prefix(worktree: Path, plan: Plan, state: object) -> None:
     import workflow as runtime
     assert isinstance(state, runtime.Execution)
+    if state.group_protocol == 3:
+        validate_integrations(worktree, plan, state)
+        return
     completed = [t for t in plan.tasks if t.completed]
     if [r.get('task_id') for r in state.records] != [t.id for t in completed]:
         raise StateError('task completion records missing or out of order')
@@ -552,6 +621,9 @@ def validate_groups(plan: Plan, state: object, *, recovering: str | None = None)
     assert isinstance(state, runtime.Execution)
     if state.group_protocol != runtime.group_protocol(plan):
         raise StateError('group grammar and execution protocol differ')
+    if state.group_protocol == 3:
+        validate_lane_groups(plan, state)
+        return
     completed = [g for g in plan.groups if g.completed and g.id != recovering]
     if [r.get('group_id') for r in state.group_records] != [g.id for g in completed]:
         raise StateError('group checkpoint records missing or out of order')
@@ -576,6 +648,23 @@ def validate_groups(plan: Plan, state: object, *, recovering: str | None = None)
             raise StateError('active group assignment is stale or out of order')
 
 
+def validate_lane_groups(plan: Plan, state: object) -> None:
+    """Protocol 3: each integration record matches its checked group; lane tokens are never reused."""
+    if state.active_group is not None:
+        raise StateError('parallel execution has a sequential group assignment')
+    assignments: set[str] = set()
+    for record in state.group_records:
+        group = plan.group(record.get('group_id'))
+        if (group is None or not group.completed or record.get('task_ids') != group.task_ids
+                or record.get('accepted') is not True or record.get('evidence') != group.evidence
+                or not successful_evidence(group.verify, group.evidence) or record.get('commit') != group.outcome):
+            raise StateError(f'group {record.get("group_id")} integration differs from its checked group')
+        token = record.get('assignment')
+        if not isinstance(token, str) or not token or token in assignments:
+            raise StateError('invalid or reused lane assignment token')
+        assignments.add(token)
+
+
 def audit(slug: str) -> object:
     import workflow as runtime
     path, context = resolve_plan(slug)
@@ -593,6 +682,8 @@ def audit(slug: str) -> object:
             raise StateError('audit requires every task complete')
         if any(not g.completed for g in plan.groups):
             raise StateError('audit requires every group checkpoint complete')
+        if state.group_protocol == 3 and (problems := lane_leftovers(path, worktree, state)):
+            raise StateError(f'audit refuses parallel leftovers: {"; ".join(problems)}')
         validate_prefix(worktree, plan, state)
         validate_groups(plan, state)
         if not state.records:
@@ -610,8 +701,18 @@ def report(slug: str, *, markdown: bool = False) -> str:
         from preview import load_intent
         intent = load_intent(path)
         facts = {'run_intent': intent['phase'] if intent else None, 'plan': str(path), 'phase': state.phase, 'identity': asdict(state.identity), 'head': git_output(worktree, 'rev-parse', 'HEAD'), 'dirty': not runtime.clean(worktree), 'pending': [t.id for t in plan.tasks if not t.completed], 'active': asdict(state.active) if state.active else None, 'records': state.records, 'pending_groups': [g.id for g in plan.groups if not g.completed], 'active_group': asdict(state.active_group) if state.active_group else None, 'group_records': state.group_records, 'plan_drift': plan.digest != state.plan_digest}
+        lanes = {}
+        if state.group_protocol == 3:
+            # In-flight lanes without their bulky integration intents; requeued groups carry their hints.
+            lanes = {g: {k: v for k, v in e.items() if k not in {'integration', 'requeue'}}
+                     | {'integration_phase': (e.get('integration') or {}).get('phase')} for g, e in state.lanes.items()}
+            facts.update(lanes=lanes, requeued=state.requeued, integration_order=state.integration_order)
         if markdown:
             group_summary = f'Pending groups: {len(facts["pending_groups"])}. Checkpoints: {len(state.group_records)}.\n' if plan.groups else ''
+            if state.group_protocol == 3:
+                group_summary += (f'Lanes in flight: {", ".join(f"{g} ({e["status"]})" for g, e in lanes.items()) or "none"}. '
+                                  f'Requeued: {", ".join(state.requeued) or "none"}. '
+                                  f'Integration order: {", ".join(state.integration_order) or "none"}.\n')
             commit_records = state.group_records if plan.squash else state.records
             key = 'commit' if plan.squash else 'outcome'
             commits = ', '.join(str(r[key])[:7] for r in commit_records if r.get(key) != 'no-change') or 'none'

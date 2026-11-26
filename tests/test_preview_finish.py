@@ -253,6 +253,26 @@ class FinishOrderTests(FinishTestCase):
         self.assertTrue(self.task.exists())
         self.assertEqual((self.workspace / '_plans/completed/example.md').read_text(), 'older plan\n')
 
+    def test_live_lanes_block_finish_before_the_dry_run(self) -> None:
+        journal = self.workspace / '_plans/.state/example.json'
+        saved = journal.read_text()
+        journal.write_text(json.dumps({**json.loads(saved), 'lanes': {'beta': {}, 'alpha': {}}}))
+        for extra in ((), ('--dry-run',), ('--remove',)):
+            with self.subTest(extra=extra):
+                result = self.run_finish(*extra)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('plan example still has parallel lanes: in-flight lanes alpha, beta', result.stderr)
+        journal.write_text(saved)
+        leftover = finish.lanes_dir(str(self.workspace / '.bare'), 'example') / 'gamma'
+        leftover.mkdir(parents=True)
+        result = self.run_finish()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(f'leftover lane directories in {leftover.parent}: gamma', result.stderr)
+        self.assertEqual(self.finish_calls(), [])
+        self.assertTrue(self.task.exists())
+        leftover.rmdir()
+        self.assertEqual(self.run_finish().returncode, 0)
+
     def test_no_preview_finishes_normally(self) -> None:
         result = self.run_finish()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -360,6 +380,11 @@ class ReaderContractTests(unittest.TestCase):
         env = {'XDG_STATE_HOME': '/state', 'HOME': '/home/x'}
         self.assertEqual(finish.registry_dir(env), Path('/state/coding-skill/preview-hostnames'))
         self.assertEqual(finish.registry_dir({'HOME': '/home/x'}), Path('/home/x/.local/state/coding-skill/preview-hostnames'))
+
+    def test_lane_directory_matches_the_lane_writer(self) -> None:
+        import state_io
+        for env in ({'XDG_STATE_HOME': '/state', 'HOME': '/home/x'}, {'HOME': '/home/x'}):
+            self.assertEqual(finish.lanes_dir('/w/.bare', 'slug', env), state_io.plan_lanes_dir('/w/.bare', 'slug', env))
 
     def test_teardown_argv_matches_writer_lifecycle_argv(self) -> None:
         identity = pp.make_identity('example', 'task', '/w/example-2', '/w/.bare')

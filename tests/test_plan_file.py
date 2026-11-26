@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 
 HELPER = (
@@ -642,6 +643,23 @@ class PrunePlansTests(unittest.TestCase):
         self.assertEqual(reasons["renamed"], "branch still exists")
         self.assertEqual(reasons["locked"], "plan is locked")
         self.assertEqual(len(list(self.plans.glob("*.md"))), 8)
+
+    def test_plans_with_live_lanes_are_skipped(self) -> None:
+        state_home = Path(self.temp_dir.name) / "state"
+        common = plan_file.git_context(self.worktree).common_dir
+        self.plan("flight")
+        self.journal("flight", identity={"branch": "flight", "path": str(self.workspace / "flight")},
+                     lanes={"beta": {"status": "dispatched"}})
+        self.plan("leftover")
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(state_home)}):
+            leftover = plan_file.lanes_root() / plan_file.repo_digest(common) / "leftover" / "alpha"
+            leftover.mkdir(parents=True)
+            report = plan_file.prune_plans(cwd=self.worktree, apply=True)
+        reasons = self.reasons(report)
+        self.assertEqual(report["deleted"], [])
+        self.assertEqual(reasons["flight"], "plan has parallel lanes: in-flight lanes: beta")
+        self.assertEqual(reasons["leftover"], f"plan has parallel lanes: leftover lane directories in {leftover.parent}: alpha")
+        self.assertTrue((self.plans / "flight.md").exists() and (self.plans / "leftover.md").exists())
 
     def test_cli_requires_yes_to_delete(self) -> None:
         plan = self.plan("gone")

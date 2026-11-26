@@ -461,12 +461,16 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
         raise PlanFileError(f'Parallel: {parallel} requires a squash plan: execution groups that each carry a Commit')
     if grouped:
         pending_seen = False
+        # Parallel lanes integrate groups out of plan order, checking a group and its children together.
+        laned = parallel >= 2
         for group in groups:
             children = [t for t in tasks if t.group_id == group.id]
             if not children:
                 raise PlanFileError(f'empty group {group.id} requires child tasks')
-            if group.completed and (pending_seen or any(not t.completed for t in children)):
+            if group.completed and ((pending_seen and not laned) or any(not t.completed for t in children)):
                 raise PlanFileError(f'inconsistent completion state for group {group.id}')
+            if laned and not group.completed and any(t.completed for t in children):
+                raise PlanFileError(f'parallel group {group.id} checks its children only when it integrates')
             if not group.completed:
                 pending_seen = True
             if group.completed and not successful_evidence(group.verify, group.evidence):
@@ -480,13 +484,13 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
         for task in tasks:
             if not task.completed:
                 pending_task_seen = True
-            elif pending_task_seen or not task.outcome or not child_evidence_ok(task):
+            elif (pending_task_seen and not laned) or not task.outcome or not child_evidence_ok(task):
                 raise PlanFileError(f'inconsistent completion state or missing Outcome/Evidence for child {task.id}')
             if not task.completed and (task.outcome or task.evidence):
                 raise PlanFileError(f'pending child {task.id} cannot carry completion records')
             group_index = next(i for i, g in enumerate(groups) if g.id == task.group_id)
             pending_index = next((i for i, g in enumerate(groups) if g.id == pending_group), len(groups))
-            if task.completed and group_index > pending_index:
+            if task.completed and group_index > pending_index and not laned:
                 raise PlanFileError('completed child cannot follow an uncheckpointed group')
     return Plan(content, top.get('Worktree'), top.get('Launch worktree'), top.get('Launch branch'), tasks, groups,
                 parallel, lane_links, merge_json)
@@ -667,6 +671,37 @@ def mark_group_complete(plan: Plan, group_id: str, evidence: list[dict[str, obje
     return ''.join(lines)
 
 
+def mark_group_integrated(plan: Plan, group_id: str, outcomes: dict[str, str],
+                          evidence: list[dict[str, object]], *, outcome: str) -> str:
+    """Check one parallel group and all its children at integration, in any plan order.
+
+    Each child's Outcome is its lane WIP commit (or no-change); the group's
+    Outcome is the integrated commit and its Evidence the Verify that ran last.
+    """
+    group = plan.group(group_id)
+    if plan.parallel < 2 or group is None or group.commit is None:
+        raise PlanFileError('integration checks a squash group of a Parallel plan')
+    if group.completed:
+        raise PlanFileError(f'group {group_id} is already checked')
+    children = [t for t in plan.tasks if t.group_id == group_id]
+    if any(t.completed for t in children) or sorted(outcomes) != sorted(group.task_ids):
+        raise PlanFileError(f'integration of {group_id} requires an Outcome for each of its pending children')
+    if not successful_evidence(group.verify, evidence):
+        raise PlanFileError('group completion requires matching successful Evidence')
+    for value in (outcome, *outcomes.values()):
+        if value != 'no-change' and not HASH_RE.fullmatch(value):
+            raise PlanFileError('integration Outcome requires a full commit hash or no-change')
+    lines = plan.content.splitlines(keepends=True)
+    # Insert from the bottom so earlier line numbers stay valid.
+    for task in reversed(children):
+        lines[task.line] = lines[task.line].replace('- [ ]', '- [x]', 1)
+        lines[task.line + 1:task.line + 1] = [f'{" " * (task.indent + 2)}- Outcome: {outcomes[task.id]}\n']
+    lines[group.line] = lines[group.line].replace('- [ ]', '- [x]', 1)
+    added = [f'  - Outcome: {outcome}\n'] + [f'  - Evidence: {json.dumps(e, sort_keys=True)}\n' for e in evidence]
+    lines[group.line + 1:group.line + 1] = added
+    return ''.join(lines)
+
+
 def squash_size_warning(plan: Plan) -> str | None:
     """Squash groups are sized by shared context, not by commit count; flag one-child-group plans."""
     if not plan.squash or len(plan.groups) < 2:
@@ -749,6 +784,23 @@ def journal_identity(journal: Path) -> tuple[str | None, str | None, str | None]
     return identity['branch'], identity['path'], None
 
 
+def live_lanes(journal: Path, common_dir: Path, slug: str) -> str | None:
+    """Why a plan's lanes block pruning: in-flight lanes in its journal or leftover lane directories."""
+    reasons: list[str] = []
+    if journal.is_file() and not journal.is_symlink():
+        try:
+            data = json.loads(journal.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError, ValueError):
+            data = None  # journal_identity reports an unreadable journal.
+        lanes = data.get('lanes') if isinstance(data, dict) else None
+        if isinstance(lanes, dict) and lanes:
+            reasons.append(f'in-flight lanes: {", ".join(sorted(lanes))}')
+    directory = lanes_root() / repo_digest(common_dir) / slug
+    if directory.is_dir() and (names := sorted(p.name for p in directory.iterdir())):
+        reasons.append(f'leftover lane directories in {directory}: {", ".join(names)}')
+    return '; '.join(reasons) or None
+
+
 def prune_target(path: Path, context: GitContext, cwd: Path, live: tuple[set[Path], set[str]], *, holding_lock: bool = False) -> PruneTarget:
     """Decide whether one plan is complete and fully detached from Git and preview state."""
     slug = path.stem
@@ -768,6 +820,8 @@ def prune_target(path: Path, context: GitContext, cwd: Path, live: tuple[set[Pat
         return skip(f'plan does not parse: {exc}')
     if not plan.tasks:
         return skip('plan has no tasks')
+    if (lanes := live_lanes(state / f'{slug}.json', context.common_dir, slug)):
+        return skip(f'plan has parallel lanes: {lanes}')
     if any(not t.completed for t in plan.tasks) or any(not g.completed for g in plan.groups):
         return skip('plan has pending tasks or groups')
     branch, worktree, blocker = journal_identity(state / f'{slug}.json')

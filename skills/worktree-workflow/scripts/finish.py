@@ -321,6 +321,35 @@ def registry_dir(environment: Mapping[str, str] | None = None) -> Path:
     return base / 'coding-skill' / 'preview-hostnames'
 
 
+def lanes_dir(common_dir: str, slug: str, environment: Mapping[str, str] | None = None) -> Path:
+    """Same location as task-workflow's lane worktrees (`<lanes-root>/<repo-digest>/<slug>`); contract tests pin both."""
+    env = os.environ if environment is None else environment
+    raw = env.get('XDG_STATE_HOME', '')
+    base = Path(raw) if raw and Path(raw).is_absolute() else Path(env.get('HOME') or Path.home()) / '.local' / 'state'
+    digest = hashlib.sha256(str(Path(common_dir).resolve()).encode()).hexdigest()[:16]
+    return base.resolve() / 'coding-skill' / 'lanes' / digest / slug
+
+
+def live_lanes(task: TaskFacts, archive: PlanArchive | None) -> list[str]:
+    """In-flight lanes of the located plan journal and leftover lane directories, by name."""
+    if archive is None:
+        return []
+    problems: list[str] = []
+    journal = archive.plan.parent / STATE_DIR / f'{archive.slug}.json'
+    if journal.is_file() and not journal.is_symlink():
+        try:
+            data = json.loads(journal.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise FinishError(f'cannot read the execution journal {journal} to check for lanes: {exc}') from exc
+        lanes = data.get('lanes') if isinstance(data, dict) else None
+        if isinstance(lanes, dict) and lanes:
+            problems.append(f'in-flight lanes {", ".join(sorted(lanes))}')
+    directory = lanes_dir(task.common_dir, archive.slug)
+    if directory.is_dir() and (names := sorted(p.name for p in directory.iterdir())):
+        problems.append(f'leftover lane directories in {directory}: {", ".join(names)}')
+    return problems
+
+
 def release_claim(record: Record) -> None:
     """Remove only this runtime's claim; foreign or corrupt registries are preserved and reported."""
     registry = registry_dir()
@@ -482,6 +511,10 @@ def finish(name: str, *, branch: str | None, runner: list[str], dry_run: bool = 
     task = task_facts(runner, cwd, name)
     records = owned_records(task)
     archive = find_plan(task)
+    if (lanes := live_lanes(task, archive)):
+        assert archive is not None
+        raise FinishError(f'plan {archive.slug} still has parallel lanes: {"; ".join(lanes)}; integrate them or '
+                          'lane-requeue them, and remove leftover lanes, before finishing')
     preflight = faur_finish(runner, cwd, name, branch, dry_run=True, remove=remove)
     report: dict[str, object] = {'task': name, 'task_id': task.task_id, 'worktree': str(task.path), 'branch': branch,
                                  'mode': 'remove' if remove else 'finish', 'dry_run': dry_run, 'preflight': preflight,
