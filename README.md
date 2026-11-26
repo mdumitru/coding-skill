@@ -170,9 +170,16 @@ boundaries. One canonical task worktree serves the whole plan. Flat plans and
 old schema-1 journals keep their behavior; in-progress plans are never silently
 regrouped.
 
-The coordinator explicitly delegates one new worker per group, sequentially,
-using Claude Code non-fork agents or Codex's documented no-history spawn control
-when exposed. It passes the persisted `Context and decisions` section and scoped
+The coordinator explicitly delegates one new worker per group, using Claude
+Code non-fork agents or Codex's documented no-history spawn control when
+exposed. Workers run sequentially unless the plan sets `Parallel: N`: then the
+runner schedules groups whose declared paths do not overlap into lanes,
+detached worktrees under the user's state directory that are internal and
+temporary, never task worktrees. Up to N fresh workers run at once, one per
+lane, and the coordinator integrates each verified lane into the single task
+branch as one commit, fast-forwarding or cherry-picking with the group's
+Verify re-run; a lane that fails to integrate reruns once, alone, on the new
+HEAD. The coordinator passes the persisted `Context and decisions` section and scoped
 `group_context.py` output, receives compact outcomes, and verifies journaled
 checkpoints before advancing. Source investigations and test logs stay in workers
 and artifacts. Durable decisions travel through approved plan revisions rather

@@ -97,6 +97,37 @@ Structural validate remains available for old readable plans, but execute
 requires the documented executable metadata. Planning never installs tools or
 skills, pushes, opens a PR, or integrates/removes a worktree.
 
+## Parallel groups
+
+A squash plan may run independent groups at the same time in lanes (see
+"Parallel plans" in `plan-format.md`). The schedule trusts the declared
+`Paths`, so declare each child's completely, including tests, fixtures and
+docs it edits; an omitted path lets two lanes collide at integration. After
+`init` and `validate`, inspect the schedule:
+
+```sh
+python3 <task-workflow-dir>/scripts/plan_file.py schedule <slug>
+```
+
+- `Parallel: 3`: set it when the schedule shows more than one group per round
+  on average (pending groups divided by the number of `rounds`). Three is the
+  default, since every lane runs the project's Verify; another value (2..8)
+  needs a reason. Without
+  it, or with `Parallel: 1`, execution stays sequential, and an execution
+  cannot switch modes later, so decide before `execute:` starts.
+- `Merge json:`: list the append-only shared JSON catalogs many groups add
+  keys to (translation catalogs, registries). `hot_paths.conflicting` shows
+  which shared patterns serialize groups; only key-additive JSON belongs here.
+- `Lane links:`: list the untracked dependencies lanes need, such as
+  `node_modules` or `.venv`. Each must exist in the task worktree and be
+  Git-ignored by a pattern without a trailing slash.
+- `After:`: when several groups need the same shared helper, move that change
+  into an early foundation group and name it in each dependent group's
+  `After:`. Use `After:` for dependencies the Paths do not show.
+
+Adjust the created plan for these fields only before `execute:` starts, then
+validate and inspect the schedule again.
+
 Recommend starting `execute: <slug>` in a fresh conversation after a large
 planning session. Native workers isolate each group's detailed work; they do
 not clear the parent session or guarantee subscription savings. If fresh native

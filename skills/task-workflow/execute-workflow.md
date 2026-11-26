@@ -57,9 +57,10 @@ execution decision so the user can review it.
 ## Grouped execution
 
 For plans with Group IDs, read `group-execution.md` completely. This skill
-explicitly requests sequential delegation: automatically create one new worker
-with no conversation-history inheritance for each coherent group when the
-harness supports it. Pass scoped persisted context and required rules, use the
+explicitly requests delegation: automatically create one new worker with no
+conversation-history inheritance for each coherent group when the harness
+supports it. Without `Parallel:` (or with `Parallel: 1`) workers run one at a
+time, as follows. Pass scoped persisted context and required rules, use the
 one recorded worktree, wait for worker return, then verify and journal its group
 checkpoint before advancing. Keep investigation, diffs, and test logs in the
 worker/artifacts. Never reuse a completed group's worker for the next group.
@@ -71,6 +72,12 @@ one-group/manual fresh-session fallback in that reference. Never silently run
 all remaining groups in the current conversation or claim automatic isolation.
 For an existing assignment, resume only after confirming its previous worker
 has stopped; use the same group/token and recover pending transactions first.
+
+A plan with `Parallel:` N >= 2 instead follows "Parallel lanes" in
+`group-execution.md`: the coordinator dispatches ready groups into
+runner-created lanes, one fresh background worker per lane up to N, and
+integrates each verified lane into the one task worktree. Lanes are internal
+and temporary, never task worktrees; the final checks below are unchanged.
 
 ## Flat execution: one task at a time
 

@@ -14,8 +14,10 @@ Read the matching mode reference completely before acting:
 
 - For `plan:`, read `plan-workflow.md`.
 - For `execute:`, read `execute-workflow.md`; grouped plans also require
-  `group-execution.md`. This skill explicitly requests one fresh sequential
-  worker per group when supported, using the recorded execution worktree.
+  `group-execution.md`. This skill explicitly requests one fresh worker per
+  group when supported, using the recorded execution worktree: sequentially,
+  or, for a `Parallel:` N >= 2 plan, one per runner-created lane up to N
+  ("Parallel lanes" in `group-execution.md`).
   `execute:` ends with the repository's automatic acceptance step when it
   declares one (see `execute-workflow.md` and `run-workflow.md`).
 - For `run:`, alone or combined with `execute:`, read `run-workflow.md` (and

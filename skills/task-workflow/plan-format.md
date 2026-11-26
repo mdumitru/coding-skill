@@ -208,7 +208,8 @@ existing commit/evidence consumers. Identity replacement leaves groups intact.
 
 Children carry commit Outcome/Evidence (squash children: their WIP Outcome and
 no Evidence); groups carry independent Evidence and, for squash groups, Outcome.
-Completion must form an ordered prefix. A checked group requires every child
+Completion must form an ordered prefix (except in parallel plans; see
+"Parallel lane runtime"). A checked group requires every child
 complete and successful matching group Evidence. A pending group may contain
 completed children (including all its children), but cannot carry group Evidence.
 No child can complete beyond the first uncheckpointed group. Pending children
@@ -304,8 +305,10 @@ commands, journals, lanes root, validation and revise rules) is described in
 
 # Group assignment and checkpoint protocol
 
-Grouped journals opt into `group_protocol: 1` (per-child commits) or `2` (squash
-groups) within execution schema 1. Old flat journals omit these optional fields
+Grouped journals opt into `group_protocol: 1` (per-child commits), `2` (squash
+groups) or `3` (squash groups in parallel lanes, see "Parallel lane runtime")
+within execution schema 1. The rest of this section describes protocols 1
+and 2. Old flat journals omit these optional fields
 and retain flat behavior; revisions cannot switch between protocols, so plans
 already in progress keep their per-child commits. A grouped journal
 cannot be adopted from checked Markdown alone: retain its original checkpoint
@@ -365,6 +368,165 @@ checkpoint write recovery reuses successful journaled evidence and validates HEA
 and Markdown. Never clear locks automatically, reset state, skip a failed group,
 or start a competing worker. Final audit requires every child and group record;
 report includes pending groups, active assignment, checkpoints, and plan drift.
+
+# Parallel lane runtime
+
+A plan with `Parallel:` N >= 2 runs with `group_protocol: 3`; `start` also
+journals the execution's `start_head`. `group-next` and `group-begin` are
+refused: the coordinator dispatches groups into lanes instead (the loop is in
+"Parallel lanes" in `group-execution.md`).
+
+**Lanes.** A lane is a detached `git worktree` created from the task HEAD at
+`<lanes-root>/<repo-digest>/<slug>/<group-id>`, where `<lanes-root>` is
+`${XDG_STATE_HOME:-$HOME/.local/state}/coding-skill/lanes` and `<repo-digest>`
+the first 16 hex characters of the sha256 of the resolved common dir, outside
+every working tree. A sidecar `<group-id>.json` beside it records the plan
+path, common dir, slug, group and assignment, so plan commands run inside the
+lane resolve the canonical plan. Each `Lane links:` entry is symlinked from the
+task worktree: it must exist there and be Git-ignored in the lane by a pattern
+without a trailing slash (a directory-only pattern such as `node_modules/`
+does not match a symlink). Lanes are internal and temporary: no branch, not
+faur tasks, never finished; the runner removes them.
+
+**Journals.** The main journal `_plans/.state/<slug>.json` adds:
+
+- `start_head`;
+- `lanes`, by group ID: `{assignment, path, base, digest, status, exclusive,
+  attempt}`, with `status` `dispatching`, `dispatched`, `integrating` or
+  `requeueing`. An integrating lane holds `integration` (`phase` `started`,
+  `picked`, `verified`, `committed` or `checkpointing`; `mode`
+  `fast-forward`, `cherry-pick` or `no-change`; `error`); a requeueing lane
+  holds `requeue`;
+- `requeued`, by group ID: `{hint, ref, attempt, reason}` for groups waiting
+  to rerun exclusively;
+- `integration_order`.
+
+Group records add `base`, `lane_commit`, `mode`, `attempt` and `requeued`;
+their `start_head`/`end_head` are the task HEAD before and after integration.
+Each lane's own journal, `_plans/.state/<slug>.lanes/<group-id>.json`, holds
+its active child, child records and group phase (`assigned`, `released`,
+`squashing`, `verified`), with a lock file beside it. Lane child operations
+take only their lane lock, never the plan lock, and compare only the group
+digest recorded at dispatch (the sha256 of `## Context and decisions` plus
+that group's block), so other groups being checked or revised is not drift.
+Coordinator commands take the plan lock first, then lane locks, never the
+reverse.
+
+**Commands.** Coordinator commands run from the task worktree; every operation
+on a lane token runs from the lane path, including the coordinator's
+`group-release` and `group-complete`:
+
+```sh
+# task worktree
+python3 <skill-dir>/scripts/workflow.py lane-status <slug>
+python3 <skill-dir>/scripts/workflow.py lane-dispatch <slug> --group <group-id>
+python3 <skill-dir>/scripts/workflow.py lane-integrate <slug> --group <group-id> --assignment <token>
+python3 <skill-dir>/scripts/workflow.py lane-requeue <slug> --group <group-id> --assignment <token>
+# lane path
+python3 <skill-dir>/scripts/workflow.py begin <slug> --group <group-id> --assignment <token>
+python3 <skill-dir>/scripts/plan_file.py next <slug> --runtime
+python3 <skill-dir>/scripts/workflow.py complete <slug> --group <group-id> --assignment <token>
+python3 <skill-dir>/scripts/workflow.py group-release <slug> --group <group-id> --assignment <token>
+python3 <skill-dir>/scripts/workflow.py group-complete <slug> --group <group-id> --assignment <token> --accepted
+```
+
+- `lane-status` prints JSON: `parallel`, free `slots`, in-flight `lanes` (each
+  with its lane `phase` and `commit`, and an integrating lane's `integration`
+  as `{phase, mode, error}`), `ready` (dispatchable now, in plan order),
+  `blocked` (group to blockers), `exclusive_pending`, `requeued` and
+  `integrated`.
+- `lane-dispatch` refuses a group that is not ready, a dispatch beyond N lanes
+  in flight, and a dirty task worktree. It journals the lane as `dispatching`
+  before creating it, so a repeat resumes an interrupted dispatch, and removes
+  a half-made lane on failure. It prints `{group_id, assignment, path, base,
+  digest, status, exclusive, attempt, hint}`, where `hint` is the group's
+  `requeued` entry or null. Repeating it for an in-flight group returns the
+  same lane and token.
+- In a lane, `begin` and `complete` use the lane journal, and `next --runtime`
+  returns the lane's next child. Children are WIP commits in the lane; the
+  plan Markdown is never written. `group-release` checks the lane's child
+  chain; `group-complete --accepted` runs the group Verify and the squash
+  inside the lane and journals phase `verified` with the commit (or
+  `no-change`), tree, WIP head and evidence. A refused squash returns the lane
+  to `released`.
+- `lane-integrate` requires a `verified` lane and a clean task worktree, and
+  journals its intent (task HEAD, lane commit, mode) before moving HEAD; a
+  rerun resumes it. Modes: **fast-forward** (`git merge --ff-only`) when the
+  task HEAD is still the lane base; **cherry-pick** otherwise
+  (`cherry-pick --no-commit`, the group Verify again in the task worktree,
+  then `git commit` with hooks, checking parent, tree and message); and
+  **no-change**. It then checks the group and its children in Markdown (each
+  child's Outcome is its lane WIP commit; the group's Outcome is the
+  integrated commit or `no-change`, its Evidence the lane's Verify for
+  fast-forward and no-change, the re-Verify for cherry-pick), appends the
+  records, and removes the lane, sidecar and lane journal. Exit 0 prints the
+  execution JSON.
+  - A conflict, a failed or mutating re-Verify, a refused commit, or a hook
+    altering the commit or worktree restores the task worktree
+    (`reset --hard` to the journaled HEAD, then `git clean -fd`), keeps the
+    lane commit under `refs/task-workflow/<slug>/<group-id>/attempt-<n>`,
+    removes the lane and requeues the group as exclusive: exit 3, printing
+    `{group_id, hint, ref, attempt, reason}`.
+  - Any other error exits 2 and keeps the intent (`integration.phase`,
+    `integration.error`): fix the cause and rerun the same command. A failed
+    restore reports both errors; fix the task worktree and rerun.
+- `lane-requeue` is for the coordinator, only after it confirms the lane's
+  worker stopped. It accepts a `dispatching` or `dispatched` lane, resumes a
+  `requeueing` one and refuses an `integrating` one. It keeps the lane's
+  newest commit beyond its base (lane HEAD, else its journal) as the hint,
+  removes the lane and requeues the group as exclusive, printing
+  `{group_id, hint, ref, attempt, reason}`.
+
+**Merge json.** Integration never writes repository config or
+`info/attributes`. For a plan with `Merge json:`, it passes
+`-c core.attributesFile=_plans/.state/<slug>.lanes/merge.gitattributes` (one
+`<pattern> merge=task-workflow-json` line per pattern, deleted after each
+attempt) and
+`-c merge.task-workflow-json.driver="<python> <abs json_merge.py> %O %A %B"`,
+naming the absolute `scripts/json_merge.py` path.
+
+**Serial integration and exclusive groups.** While a lane is `integrating` or
+`requeueing`, `lane-dispatch` and another lane's `lane-integrate` are refused
+with `cannot dispatch|integrate <group> while lane <other> is integrating;
+resume it first with lane-integrate --group <other>` (or `lane-requeue` for a
+requeueing lane). A requeued group is listed under `exclusive_pending`; once
+ready, it blocks new dispatch until no lane is in flight, then dispatches
+alone with `exclusive: true` and the next `attempt`, and nothing else
+dispatches while it runs. Its hint ref is deleted when it integrates and its
+`requeued` entry moves into the group record. A group is requeued at most once:
+a second integration failure keeps its lane `dispatched` and asks for a fix-up
+child, and a second `lane-requeue` is refused with `already requeued once;
+resume its lane with a fresh worker, or add a fix-up child to it with revise`.
+
+**Validation.** Under protocol 3 checked groups need not form a prefix of
+plan order. Their set must equal the integration records, in
+`integration_order`, chained from `start_head` (each record's start HEAD is the
+previous end HEAD; the last ends at HEAD). Each group's child records are
+contiguous on its lane chain, from the lane base to its WIP head, checked like
+squash children without ancestry against HEAD. `audit` also refuses in-flight
+lanes, pending exclusive groups, leftovers under
+`<lanes-root>/<repo-digest>/<slug>/`, lane worktree registrations, lane
+journals and `refs/task-workflow/<slug>/*` refs. `report` adds `lanes` (with
+`integration_phase`), `requeued` and `integration_order`; `--markdown` adds a
+line for lanes in flight, requeued groups and the integration order.
+
+**Revise.** Under protocol 3, `revise` takes every lane lock after the plan
+lock; a lane locked by a running child operation fails it at once: retry. It
+refuses while any lane is `integrating` or `requeueing`. It may add trailing
+fix-up children to a pending or laned group, append groups, and edit pending
+groups without a lane, and re-records each lane's group digest. A child added
+to a `released` lane returns it to `assigned`; one added to a `verified` lane
+reopens it (`git reset --soft <wip_head>` in the lane, phase back to
+`assigned`, same token). It refuses any other change to a laned group
+(`After:`, `Paths`, `Commit` included; `lane-requeue` the group first to reword
+it), changing `Parallel:`, `Lane links:` or `Merge json:` while any lane
+exists, and a revision that makes two laned groups conflict. Switching
+`Parallel:` between 1 and N >= 2 is always refused.
+
+**Finish and prune.** The worktree-workflow finish wrapper refuses, before
+faur's dry-run and in every mode, a task whose plan journal has `lanes` or
+whose lane directories remain (`plan <slug> still has parallel lanes: ...`).
+`prune` skips such plans with `plan has parallel lanes: ...`.
 
 # Persisted worker context
 
