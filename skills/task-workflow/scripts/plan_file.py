@@ -23,8 +23,13 @@ SLUG_RE = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
 MAX_PLAN_SLUG = 63
 HASH_RE = re.compile(r'^[0-9a-f]{40}(?:[0-9a-f]{24})?$')
 CHECKBOX = re.compile(r'^- \[([ xX])\] (\S.*)$')
-METADATA = re.compile(r'^(  |    )- (Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome):\s*(.*)$')
-RESERVED = re.compile(r'^\s*(?:-\s*)?(Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome|Done when|Worktree|Launch worktree|Launch branch):', re.I)
+METADATA = re.compile(r'^(  |    )- (Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome|After):\s*(.*)$')
+RESERVED = re.compile(r'^\s*(?:-\s*)?(Group|Task|Commit|Body|Paths|Verify|Evidence|Outcome|After|Done when|Worktree|Launch worktree|Launch branch|Parallel|Lane links|Merge json):', re.I)
+# Top-level metadata lines, all before the first checkbox.
+TOP_FIELD = re.compile(r'^(Worktree|Launch worktree|Launch branch|Parallel|Lane links|Merge json):\s*(.*)$')
+IDENTITY_FIELDS = ('Worktree', 'Launch worktree', 'Launch branch')
+MAX_PARALLEL = 8
+GLOB_CHARS = '*?['
 
 
 class PlanFileError(Exception):
@@ -78,6 +83,7 @@ class Group:
     commit: str | None = None
     body: str | None = None
     outcome: str | None = None
+    after: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -88,6 +94,9 @@ class Plan:
     launch_branch: str | None
     tasks: list[Task]
     groups: list[Group] = field(default_factory=list)
+    parallel: int = 1
+    lane_links: list[str] = field(default_factory=list)
+    merge_json: list[str] = field(default_factory=list)
 
     @property
     def digest(self) -> str:
@@ -181,6 +190,44 @@ def json_strings(raw: str, field: str) -> list[str]:
     return value
 
 
+def relative_patterns(values: list[str], field: str) -> list[str]:
+    """Repository-relative path patterns: no absolute path, parent traversal, or backslash."""
+    if any(p.startswith('/') or '..' in Path(p).parts or '\\' in p for p in values):
+        raise PlanFileError(f'{field} must be relative patterns without parent traversal')
+    return values
+
+
+def parse_parallel(raw: str) -> int:
+    if not re.fullmatch(r'[1-9]\d*', raw) or not 1 <= int(raw) <= MAX_PARALLEL:
+        raise PlanFileError(f'Parallel: requires an integer from 1 to {MAX_PARALLEL}')
+    return int(raw)
+
+
+def parse_lane_links(raw: str) -> list[str]:
+    links = relative_patterns(json_strings(raw, 'Lane links'), 'Lane links')
+    for link in links:
+        if any(c in link for c in GLOB_CHARS):
+            raise PlanFileError(f'Lane links entry {link!r} must be a literal path, not a glob')
+        if not Path(link).parts or Path(link).parts == ('.',):
+            raise PlanFileError(f'Lane links entry {link!r} must name a path inside the repository')
+    if len(set(links)) != len(links):
+        raise PlanFileError('Lane links must not repeat a path')
+    return links
+
+
+def parse_after(raw: str, group_id: str, earlier: list[str], known: set[str]) -> list[str]:
+    after = json_strings(raw, 'After')
+    for name in after:
+        if not SLUG_RE.fullmatch(name):
+            raise PlanFileError(f'group {group_id} After entry {name!r} is not a group ID')
+        if name not in earlier:
+            where = 'a later or the same group' if name in known else 'an unknown group'
+            raise PlanFileError(f'group {group_id} After names {where}: {name}; After may name earlier groups only')
+    if len(set(after)) != len(after):
+        raise PlanFileError(f'group {group_id} After must not repeat a group')
+    return after
+
+
 def parse_evidence(values: list[str]) -> list[dict[str, object]]:
     evidence: list[dict[str, object]] = []
     for raw in values:
@@ -212,16 +259,25 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
             if not re.fullmatch(r'(?:  )?- \[([ xX])\] (\S.*)', line):
                 raise PlanFileError(f'malformed, nested, or unsupported checkbox on line {i + 1}; only groups and one child level are supported')
             starts.append(i)
-        match = re.match(r'^(Worktree|Launch worktree|Launch branch):\s*(.*)$', line)
+        match = TOP_FIELD.match(line)
         if match:
             if starts or match[1] in top:
                 raise PlanFileError(f'duplicate or misplaced {match[1]} field on line {i + 1}')
             raw = match[2]
             value = raw[1:-1] if raw.startswith('`') and raw.endswith('`') else raw
+            if match[1] not in IDENTITY_FIELDS:
+                top[match[1]] = value.strip()
+                continue
             if not value or '`' in value or (match[1] != 'Launch worktree' and re.search(r'\s', value)):
                 raise PlanFileError(f'malformed {match[1]} field')
             top[match[1]] = value
-    if not is_faur and top:
+    parallel = parse_parallel(top['Parallel']) if 'Parallel' in top else 1
+    lane_links = parse_lane_links(top['Lane links']) if 'Lane links' in top else []
+    merge_json = relative_patterns(json_strings(top['Merge json'], 'Merge json'), 'Merge json') if 'Merge json' in top else []
+    for name in ('Lane links', 'Merge json'):
+        if name in top and parallel < 2:
+            raise PlanFileError(f'{name}: requires Parallel: N with N >= 2')
+    if not is_faur and any(key in top for key in IDENTITY_FIELDS):
         raise PlanFileError('plain-repository plan must not contain worktree metadata')
     if is_faur and ('Worktree' not in top or not SLUG_RE.fullmatch(top['Worktree'])):
         raise PlanFileError('faur plan must contain exactly one valid Worktree: slug')
@@ -233,6 +289,8 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
         raise PlanFileError('plan must contain at least one checkbox task')
     reserved_ids = {explicit_id(m[3], m[2]) for line in lines
                     if (m := METADATA.fullmatch(line)) and m[2] in {'Task', 'Group'}}
+    group_ids = {explicit_id(m[3], m[2]) for line in lines
+                 if (m := METADATA.fullmatch(line)) and m[2] == 'Group'}
     tasks: list[Task] = []
     groups: list[Group] = []
     consumed: set[int] = set()
@@ -301,8 +359,11 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
         if outcome is not None and outcome != 'no-change' and not HASH_RE.fullmatch(outcome):
             raise PlanFileError('Outcome requires a full commit hash or no-change')
         if is_group:
-            if any(key not in {'Group', 'Verify', 'Evidence', 'Commit', 'Body', 'Outcome'} for key in fields):
+            if any(key not in {'Group', 'Verify', 'Evidence', 'Commit', 'Body', 'Outcome', 'After'} for key in fields):
                 raise PlanFileError(f'group {item_id} contains child-only metadata')
+            if 'After' in fields and parallel < 2:
+                raise PlanFileError(f'group {item_id} After requires Parallel: N with N >= 2')
+            after = parse_after(fields['After'][0], item_id, [g.id for g in groups], group_ids) if 'After' in fields else []
             if not verify:
                 raise PlanFileError(f'group {item_id} requires at least one Verify')
             if outcome is not None and commit is None:
@@ -311,18 +372,18 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
                 raise PlanFileError('either every group or no group may carry a squash Commit')
             group_end = next((i for i in starts[n + 1:] if not lines[i].startswith(' ')), len(lines))
             groups.append(Group(item_id, match[2], completed, start, group_end, done[0], verify, evidence, [],
-                                commit, body, outcome))
+                                commit, body, outcome, after))
             continue
         if 'Group' in fields:
             raise PlanFileError('misplaced Group metadata')
+        if 'After' in fields:
+            raise PlanFileError(f'After on task line {start + 1} is group metadata; place it with its group before the children')
         squash_child = current is not None and current.commit is not None
         if squash_child and any(key in fields for key in ('Commit', 'Body', 'Verify')):
             raise PlanFileError(f'child {item_id} of squash group {current.id} must not carry Commit, Body, or Verify; its group commits and verifies')
         raw_paths = fields.get('Paths', [''])[0]
         legacy_paths = raw_paths and not raw_paths.startswith('[') and 'Commit' not in fields and 'Verify' not in fields
-        paths = json_strings(raw_paths, 'Paths') if raw_paths and not legacy_paths else []
-        if any(p.startswith('/') or '..' in Path(p).parts or '\\' in p for p in paths):
-            raise PlanFileError('Paths must be relative patterns without parent traversal')
+        paths = relative_patterns(json_strings(raw_paths, 'Paths'), 'Paths') if raw_paths and not legacy_paths else []
         task = Task(item_id, match[2], completed, start, end, 'Task' in fields,
                     done[0], commit, paths, verify, evidence, outcome, current.id if current else None, indent, body)
         if runtime:
@@ -336,8 +397,10 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
             current.task_ids.append(item_id)
         tasks.append(task)
     for i, line in enumerate(lines):
-        if RESERVED.match(line) and i not in consumed and not re.match(r'^(Worktree|Launch worktree|Launch branch):', line):
+        if RESERVED.match(line) and i not in consumed and not TOP_FIELD.match(line):
             raise PlanFileError(f'malformed or misplaced metadata on line {i + 1}')
+    if parallel >= 2 and not (grouped and groups[0].commit is not None):
+        raise PlanFileError(f'Parallel: {parallel} requires a squash plan: execution groups that each carry a Commit')
     if grouped:
         pending_seen = False
         for group in groups:
@@ -367,7 +430,8 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
             pending_index = next((i for i, g in enumerate(groups) if g.id == pending_group), len(groups))
             if task.completed and group_index > pending_index:
                 raise PlanFileError('completed child cannot follow an uncheckpointed group')
-    return Plan(content, top.get('Worktree'), top.get('Launch worktree'), top.get('Launch branch'), tasks, groups)
+    return Plan(content, top.get('Worktree'), top.get('Launch worktree'), top.get('Launch branch'), tasks, groups,
+                parallel, lane_links, merge_json)
 
 
 def successful_evidence(verify: list[list[str]], evidence: list[dict[str, object]]) -> bool:
@@ -524,6 +588,9 @@ def validate_plan(slug: str, *, cwd: Path | None = None, runtime: bool = False) 
             raise PlanFileError('; '.join(errors))
     if (warning := squash_size_warning(plan)):
         LOGGER.warning('%s', warning)
+    if plan.parallel >= 2:
+        import schedule
+        LOGGER.info('%s', schedule.summary(plan))
     completed = sum(t.completed for t in plan.tasks)
     groups_done = sum(g.completed for g in plan.groups)
     return ValidationResult(str(path), context.is_faur, plan.worktree, TaskCounts(len(plan.tasks), len(plan.tasks) - completed, completed), TaskCounts(len(plan.groups), len(plan.groups) - groups_done, groups_done))
@@ -664,6 +731,8 @@ def build_parser() -> argparse.ArgumentParser:
         elif name == 'init':
             p.add_argument('--content', type=Path, help='UTF-8 Markdown input file')
             p.add_argument('--migrate', action='store_true', help='add stable IDs to an existing plan')
+    plan_schedule = sub.add_parser('schedule', help='print the conflict graph, rounds and hot paths of pending groups')
+    plan_schedule.add_argument('slug')
     prune = sub.add_parser('prune', help='list completed plans whose worktree and branch are gone')
     prune.add_argument('--yes', action='store_true', help='delete the listed plans and their execution journals')
     return parser
@@ -695,6 +764,9 @@ def main(argv: list[str] | None = None) -> int:
                     plan = parse_plan(content, is_faur=context.is_faur)
                     atomic_write(path, migrate_ids(plan), exclusive=True)
             print(json.dumps(asdict(validate_plan(args.slug)), sort_keys=True))
+        elif args.operation == 'schedule':
+            import schedule
+            print(json.dumps(schedule.schedule(read_plan(path, context)), sort_keys=True))
         elif args.operation == 'next':
             plan = read_plan(path, context, runtime=args.runtime)
             task = next((t for t in plan.tasks if not t.completed), None)

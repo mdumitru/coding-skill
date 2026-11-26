@@ -3,7 +3,9 @@
 A plan has a visible `# TODO: title`, then top-level metadata before its tasks.
 Fenced examples do not count. Faur plans have one `Worktree: slug`; optional
 `Launch worktree:` (absolute path) and `Launch branch:` must occur together.
-Plain repository plans forbid all three fields.
+Plain repository plans forbid all three fields. The parallel fields
+`Parallel:`, `Lane links:` and `Merge json:` are allowed in both layouts (see
+"Parallel plans").
 
 Legacy flat tasks are top-level `- [ ] text` or `- [x] text`. Flat plans retain their existing behavior. New plans use execution groups below.
 Each task has exactly one subordinate `  - Done when: condition`, before the
@@ -217,6 +219,88 @@ Flat executable plans and schema-version-1 journals remain supported. Grouping
 is explicit and must never be inferred or introduced into an in-progress flat
 execution. Older readers reject the Group metadata/nesting instead of treating
 a group as a commit task. Use the updated package for grouped plans.
+
+# Parallel plans
+
+A squash plan may let independent groups run at the same time. It opts in with
+top-level metadata beside `Worktree:`, before the first checkbox, in plain and
+faur plans alike:
+
+```markdown
+# TODO: improve input handling
+
+Parallel: 3
+Lane links: ["node_modules", ".venv"]
+Merge json: ["messages/*.json"]
+
+## Context and decisions
+
+- [ ] Add the shared validation helpers.
+  - Group: helpers
+  - Commit: add shared validation helpers
+  - Verify: ["python3", "-m", "unittest"]
+  - Done when: the helpers are tested.
+  - [ ] ...
+- [ ] Validate requests with the shared helpers.
+  - Group: requests
+  - Commit: validate requests with the shared helpers
+  - After: ["helpers"]
+  - Verify: ["python3", "-m", "unittest"]
+  - Done when: requests are validated.
+  - [ ] ...
+```
+
+- `Parallel: N` is an integer from 1 to 8; absent means 1. `1` keeps the
+  sequential protocol. N >= 2 requires a squash plan (every group has a
+  `Commit:`); flat and per-child plans are refused. Prefer 3: every lane runs
+  the project's Verify.
+- `Lane links:` is a nonempty JSON array of repository-relative literal paths
+  (no absolute path, `..`, backslash, glob character, `.`, or repetition):
+  untracked dependencies, such as `node_modules` or `.venv`, that each lane
+  links from the task worktree.
+- `Merge json:` is a nonempty JSON array of repository-relative path patterns
+  for JSON files that groups only add keys to, such as translation catalogs.
+  They are merged key by key and left out of the conflict graph.
+- `After: [...]` is optional group metadata, before the children: a nonempty
+  JSON array of group IDs that must integrate first. It may name only earlier
+  groups, each once; an unknown, later, or the same group is refused, and so
+  is `After:` on a child.
+- `Lane links:`, `Merge json:` and `After:` require `Parallel:` N >= 2.
+
+Every parse enforces these rules, so `init`, `validate`, `validate --runtime`
+and `revise` all refuse a plan that breaks one.
+
+Two pending groups conflict when one names the other in `After:`, or when a
+child path pattern of one overlaps one of the other. Overlap is deliberately
+conservative, since a false positive only serializes two groups. Two patterns
+overlap when they are equal, when either matches the other's literal text with
+`fnmatch` (where `*` also crosses `/`), or when both contain glob characters
+and the literal prefix of one, up to its first `*`, `?` or `[`, is a prefix of
+the other's. So `src/*.ts` overlaps `src/app.ts` and `src/lib/**`, `*.json`
+overlaps every glob, and `src/*.ts` does not overlap `docs/*.md`. A child path
+matched by a `Merge json:` pattern is ignored on both sides. The schedule
+trusts the declared `Paths`, so declare each child's completely.
+
+A pending group is *ready* when every conflicting group earlier in plan order
+has integrated and no in-flight group conflicts with it. Rounds are the greedy
+layering of ready sets in plan order: round one is what is ready at the start,
+the next is what becomes ready once the previous rounds integrate. Inspect the
+schedule of any plan with:
+
+```sh
+python3 <skill-dir>/scripts/plan_file.py schedule <slug>
+```
+
+It prints JSON `{parallel, rounds, edges, hot_paths}` over pending groups:
+`rounds` lists group IDs per round; each edge names its two `groups` (earlier
+first), whether it comes from `after`, and the overlapping pattern pairs in
+`paths`; `hot_paths` has `conflicting` and `merge_json` lists of patterns
+declared by two or more groups, each with its `count` and `groups`, most shared
+first. `validate` logs a one-line rounds summary for parallel plans.
+
+How the runner executes the groups of such a plan in lanes (protocol 3: lane
+commands, journals, lanes root, validation and revise rules) is described in
+"Parallel lane runtime" below.
 
 # Group assignment and checkpoint protocol
 
