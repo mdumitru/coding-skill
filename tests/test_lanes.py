@@ -314,6 +314,54 @@ class LaneDispatchTests(LaneFixture):
                 self.dispatch('omega')
             self.assertEqual(sorted(workflow.load(self.plan).lanes), ['alpha', 'beta'])
 
+    def test_execution_limit_overrides_the_plan(self) -> None:
+        with working_directory(self.repo):
+            self.plan.write_text(parallel_plan(parallel=3))
+            workflow.start('example', runner=['unused'], parallel=1)
+            self.assertEqual(workflow.load(self.plan).lane_limit, 1)
+            self.assertEqual((self.status()['parallel'], self.status()['limit'], self.status()['slots']), (3, 1, 1))
+            self.dispatch('alpha')
+            with self.assertRaisesRegex(StateError, 'the execution limit of 1 allows no more'):
+                self.dispatch('beta')
+            # Resuming with another value replaces it; the plan's own N clears the override.
+            workflow.start('example', runner=['unused'], parallel=2)
+            self.dispatch('beta')
+            self.assertEqual(self.status()['slots'], 0)
+            workflow.start('example', runner=['unused'], parallel=3)
+            self.assertIsNone(workflow.load(self.plan).lane_limit)
+            self.assertEqual(json.loads(completion.report('example'))['lane_limit'], 3)
+            self.dispatch('delta')
+            # Resuming without --parallel keeps whatever is recorded.
+            workflow.start('example', runner=['unused'])
+            self.assertEqual(self.status()['limit'], 3)
+
+    def test_execution_limit_may_exceed_the_plan(self) -> None:
+        with working_directory(self.repo):
+            self.plan.write_text(parallel_plan(parallel=2))
+            workflow.start('example', runner=['unused'], parallel=3)
+            for group in ('alpha', 'beta', 'delta'):
+                self.dispatch(group)
+            self.assertIn('Lane limit: 3.', completion.report('example', markdown=True))
+
+    def test_execution_limit_refusals(self) -> None:
+        with working_directory(self.repo):
+            self.plan.write_text(parallel_plan().replace('Parallel: 2\n', ''))
+            with self.assertRaisesRegex(StateError, 'requires a plan with Parallel'):
+                workflow.start('example', runner=['unused'], parallel=2)
+            self.plan.write_text(parallel_plan())
+            for value in (0, 9):
+                with self.subTest(value=value), self.assertRaisesRegex(StateError, 'from 1 to 8'):
+                    workflow.start('example', runner=['unused'], parallel=value)
+            self.assertFalse(workflow.state_path(self.plan).exists())
+            workflow.start('example', runner=['unused'], parallel=1)
+            data = json.loads(workflow.state_path(self.plan).read_text())
+            data['lane_limit'] = 'two'
+            workflow.state_path(self.plan).write_text(json.dumps(data))
+            with self.assertRaisesRegex(StateError, 'lane limit must be an integer'):
+                workflow.load(self.plan)
+        args = workflow.build_parser().parse_args(['start', 'example', '--parallel', '2'])
+        self.assertEqual(args.parallel, 2)
+
     def test_sequential_plans_refuse_lane_commands(self) -> None:
         with working_directory(self.repo):
             self.start(parallel_plan().replace('Parallel: 2\n', ''))

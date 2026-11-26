@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import os
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
@@ -10,6 +11,7 @@ if TYPE_CHECKING:  # Typing only; plan_file imports this module lazily.
     from plan_file import Group, Plan
 
 GLOB_CHARS = '*?['
+MAX_PARALLEL = 8  # Mirrors plan_file.MAX_PARALLEL; this module cannot import plan_file at load time.
 
 
 def literal_prefix(pattern: str) -> str:
@@ -125,8 +127,29 @@ def hot_paths(plan: Plan) -> dict[str, list[dict[str, object]]]:
     return {'conflicting': shared(False), 'merge_json': shared(True)}
 
 
-def schedule(plan: Plan) -> dict[str, object]:
-    return {'parallel': plan.parallel, 'rounds': rounds(plan), 'edges': conflict_edges(plan), 'hot_paths': hot_paths(plan)}
+def cpu_count() -> int:
+    """CPUs this process may run on (its affinity mask where available), at least 1."""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def suggested_parallel(layers: list[list[str]], cpus: int) -> int:
+    """`Parallel:` worth setting: the widest round, capped by half the CPUs (every lane runs Verify) and 8.
+
+    1 means the plan gains nothing from lanes and should stay sequential.
+    """
+    widest = max((len(layer) for layer in layers), default=0)
+    return max(1, min(widest, cpus // 2, MAX_PARALLEL))
+
+
+def schedule(plan: Plan, *, cpus: int | None = None) -> dict[str, object]:
+    layers = rounds(plan)
+    cpus = cpu_count() if cpus is None else cpus
+    return {'parallel': plan.parallel, 'rounds': layers, 'edges': conflict_edges(plan), 'hot_paths': hot_paths(plan),
+            'widest_round': max((len(layer) for layer in layers), default=0), 'cpu_count': cpus,
+            'suggested_parallel': suggested_parallel(layers, cpus)}
 
 
 def summary(plan: Plan) -> str:
@@ -135,4 +158,5 @@ def summary(plan: Plan) -> str:
     pending = sum(len(layer) for layer in layers)
     widest = max((len(layer) for layer in layers), default=0)
     return (f'parallel schedule: Parallel {plan.parallel}, {pending} pending groups in {len(layers)} rounds '
-            f'(widest {widest}), {len(conflict_edges(plan))} conflict edges')
+            f'(widest {widest}), {len(conflict_edges(plan))} conflict edges, '
+            f'suggested Parallel {suggested_parallel(layers, cpu_count())}')

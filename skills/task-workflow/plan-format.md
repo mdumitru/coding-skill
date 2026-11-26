@@ -292,12 +292,16 @@ schedule of any plan with:
 python3 <skill-dir>/scripts/plan_file.py schedule <slug>
 ```
 
-It prints JSON `{parallel, rounds, edges, hot_paths}` over pending groups:
+It prints JSON `{parallel, rounds, edges, hot_paths, widest_round, cpu_count,
+suggested_parallel}` over pending groups:
 `rounds` lists group IDs per round; each edge names its two `groups` (earlier
 first), whether it comes from `after`, and the overlapping pattern pairs in
 `paths`; `hot_paths` has `conflicting` and `merge_json` lists of patterns
 declared by two or more groups, each with its `count` and `groups`, most shared
-first. `validate` logs a one-line rounds summary for parallel plans.
+first. `suggested_parallel` is the widest round capped by half of `cpu_count`
+(the CPUs this process may use) and 8, at least 1; 1 means lanes gain nothing.
+`validate` logs a one-line rounds summary, with the suggestion, for parallel
+plans.
 
 How the runner executes the groups of such a plan in lanes (protocol 3: lane
 commands, journals, lanes root, validation and revise rules) is described in
@@ -372,7 +376,12 @@ report includes pending groups, active assignment, checkpoints, and plan drift.
 # Parallel lane runtime
 
 A plan with `Parallel:` N >= 2 runs with `group_protocol: 3`; `start` also
-journals the execution's `start_head`. `group-next` and `group-begin` are
+journals the execution's `start_head`. N caps the lanes in flight unless the
+execution sets its own cap: `workflow.py start <slug> --parallel <K>` (1..8,
+above or below N) journals `lane_limit` on a new or resumed execution; K equal
+to N clears it, and a resume without `--parallel` keeps it. Lowering it below
+the lanes in flight only stops new dispatches. It is refused for a plan
+without N >= 2, since an execution cannot switch to lanes. `group-next` and `group-begin` are
 refused: the coordinator dispatches groups into lanes instead (the loop is in
 "Parallel lanes" in `group-execution.md`).
 
@@ -391,6 +400,7 @@ faur tasks, never finished; the runner removes them.
 **Journals.** The main journal `_plans/.state/<slug>.json` adds:
 
 - `start_head`;
+- `lane_limit`: the execution's `--parallel` cap, or null for N;
 - `lanes`, by group ID: `{assignment, path, base, digest, status, exclusive,
   attempt}`, with `status` `dispatching`, `dispatched`, `integrating` or
   `requeueing`. An integrating lane holds `integration` (`phase` `started`,
@@ -430,13 +440,14 @@ python3 <skill-dir>/scripts/workflow.py group-release <slug> --group <group-id> 
 python3 <skill-dir>/scripts/workflow.py group-complete <slug> --group <group-id> --assignment <token> --accepted
 ```
 
-- `lane-status` prints JSON: `parallel`, free `slots`, in-flight `lanes` (each
+- `lane-status` prints JSON: `parallel` (the plan's N), the effective
+  `limit`, free `slots` under it, in-flight `lanes` (each
   with its lane `phase` and `commit`, and an integrating lane's `integration`
   as `{phase, mode, error}`), `ready` (dispatchable now, in plan order),
   `blocked` (group to blockers), `exclusive_pending`, `requeued` and
   `integrated`.
-- `lane-dispatch` refuses a group that is not ready, a dispatch beyond N lanes
-  in flight, and a dirty task worktree. It journals the lane as `dispatching`
+- `lane-dispatch` refuses a group that is not ready, a dispatch beyond the
+  limit of lanes in flight, and a dirty task worktree. It journals the lane as `dispatching`
   before creating it, so a repeat resumes an interrupted dispatch, and removes
   a half-made lane on failure. It prints `{group_id, assignment, path, base,
   digest, status, exclusive, attempt, hint}`, where `hint` is the group's

@@ -175,8 +175,8 @@ Code non-fork agents or Codex's documented no-history spawn control when
 exposed. Workers run sequentially unless the plan sets `Parallel: N`: then the
 runner schedules groups whose declared paths do not overlap into lanes,
 detached worktrees under the user's state directory that are internal and
-temporary, never task worktrees. Up to N fresh workers run at once, one per
-lane, and the coordinator integrates each verified lane into the single task
+temporary, never task worktrees. Up to N fresh workers run at once (or K, for
+`execute: <slug> parallel: <K>`), one per lane, and the coordinator integrates each verified lane into the single task
 branch as one commit, fast-forwarding or cherry-picking with the group's
 Verify re-run; a lane that fails to integrate reruns once, alone, on the new
 HEAD. The coordinator passes the persisted `Context and decisions` section and scoped

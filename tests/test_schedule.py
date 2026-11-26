@@ -228,6 +228,22 @@ class ScheduleTests(unittest.TestCase):
         self.assertNotIn('a', schedule.conflicts(plan))
         self.assertEqual(schedule.rounds(plan), [['b', 'c', 'e'], ['d', 'f']])
 
+    def test_suggested_parallel(self) -> None:
+        cases = [
+            ([['a', 'b', 'c']], 16, 3),   # the widest round bounds it
+            ([['a', 'b', 'c']], 4, 2),    # half the CPUs bound it
+            ([['a', 'b', 'c']], 1, 1),    # one CPU still allows one lane
+            ([['a'], ['b']], 16, 1),      # one group per round: stay sequential
+            ([], 16, 1),                  # nothing pending
+            ([[str(i) for i in range(12)]], 64, 8),  # the grammar's maximum
+        ]
+        for layers, cpus, expected in cases:
+            with self.subTest(layers=layers, cpus=cpus):
+                self.assertEqual(schedule.suggested_parallel(layers, cpus), expected)
+        report = schedule.schedule(parse(SCHEDULE_PLAN), cpus=4)
+        self.assertEqual((report['widest_round'], report['cpu_count'], report['suggested_parallel']), (3, 4, 2))
+        self.assertGreaterEqual(schedule.cpu_count(), 1)
+
     def test_hot_paths(self) -> None:
         self.assertEqual(schedule.hot_paths(parse(SCHEDULE_PLAN)), {
             'conflicting': [{'pattern': 'CHANGELOG.md', 'count': 2, 'groups': ['c', 'd']}],
@@ -286,6 +302,9 @@ class ParallelValidateTests(unittest.TestCase):
         self.assertEqual(report['rounds'], ROUNDS)
         self.assertEqual(report['edges'], EDGES)
         self.assertEqual(report['hot_paths']['merge_json'][0]['pattern'], 'messages/en.json')
+        self.assertEqual(report['widest_round'], 3)
+        self.assertIn(report['suggested_parallel'], range(1, 4))
+        self.assertIn(f"suggested Parallel {report['suggested_parallel']}", result.stderr)
 
     def test_sequential_validate_prints_no_schedule(self) -> None:
         result = self.validate(squash_plan())

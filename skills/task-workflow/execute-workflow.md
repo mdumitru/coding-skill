@@ -1,7 +1,8 @@
 # `execute:` Mode
 
 The text after the exact keyword is a lowercase kebab-case plan slug, without
-an extension or directory. Read `plan-format.md` for grammar and recovery.
+an extension or directory, optionally followed by `parallel: <K>` (K from 1 to
+8): pass it to start as `--parallel <K>`. Read `plan-format.md` for grammar and recovery.
 Resolve helpers by absolute path within this skill, retaining that path after
 changing directories. Never search for a fallback plan or derive task paths.
 
@@ -25,6 +26,11 @@ Worktree/Launch fields atomically using faur's response. Plain repositories work
 in place. Use the returned path for all subsequent work. Before editing, check
 the plan's acceptance conditions against the refreshed checkout. Use the
 runner's verified no-change outcome for work upstream has already completed.
+
+`--parallel <K>` caps this execution's lanes in flight at K instead of a
+`Parallel:` plan's N, for example lower on a small machine or `1` to run one
+lane at a time. It is journaled, so a resume keeps it unless given again, and
+is refused for a plan without `Parallel:` N >= 2.
 
 For an existing run, call start from its recorded task path. The runner resumes
 its recorded history and pending transactions. Interrupted startup may require
@@ -75,7 +81,8 @@ has stopped; use the same group/token and recover pending transactions first.
 
 A plan with `Parallel:` N >= 2 instead follows "Parallel lanes" in
 `group-execution.md`: the coordinator dispatches ready groups into
-runner-created lanes, one fresh background worker per lane up to N, and
+runner-created lanes, one fresh background worker per lane up to N (or the
+execution's `--parallel` limit), and
 integrates each verified lane into the one task worktree. Lanes are internal
 and temporary, never task worktrees; the final checks below are unchanged.
 

@@ -24,7 +24,8 @@ verification, and commits; do not create another worktree or mark checkboxes
 by hand. One `execute:`, one task worktree. New plans use coherent execution
 groups that each squash into one commit, verified once per group. For grouped `execute:`, explicitly delegate
 one fresh worker per group when supported: sequentially, or one per lane up to
-a plan's `Parallel:` limit; workers resume that same identity. A `Parallel`
+a plan's `Parallel:` limit, which `execute: <slug> parallel: <K>` overrides for
+that run; workers resume that same identity. A `Parallel`
 plan's runner-created lane worktrees are internal and temporary, not task
 worktrees. Persist decisions in the plan and verify group checkpoints before
 advancing. Without fresh-worker support, checkpoint one group and return

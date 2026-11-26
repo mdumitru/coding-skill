@@ -145,7 +145,8 @@ worker contract, and the fresh-context rules still apply, with these changes.
 Coordinator loop, until every group is integrated (lane commands run from the
 task worktree):
 
-1. `workflow.py lane-status <slug>`: `parallel`, free `slots`, in-flight
+1. `workflow.py lane-status <slug>`: `parallel`, the effective `limit`
+   (the execution's `--parallel` cap, else N), free `slots`, in-flight
    `lanes` with their `phase`, `ready` and `blocked` groups (with blockers),
    `exclusive_pending`, `requeued`, and `integrated`.
 2. For each `ready` group, in order, up to `slots`:
@@ -221,8 +222,9 @@ worker.
 - Codex: one `spawn_agent` call per lane with explicit fresh context, then
   wait on each with the exposed collaboration tools.
 - Without several concurrent fresh workers, still use lanes, one at a time:
-  dispatch one ready group, run its worker, release, complete and integrate
-  it, then dispatch the next. Correctness does not depend on N. Without any
+  resume with `workflow.py start <slug> --parallel 1`, then dispatch one ready
+  group, run its worker, release, complete and integrate it, then dispatch the
+  next. Correctness does not depend on N. Without any
   fresh native worker, the manual continuation below applies per lane: run one
   dispatched lane from its path in the current conversation, integrate it, and
   stop with the continuation.

@@ -109,12 +109,14 @@ docs it edits; an omitted path lets two lanes collide at integration. After
 python3 <task-workflow-dir>/scripts/plan_file.py schedule <slug>
 ```
 
-- `Parallel: 3`: set it when the schedule shows more than one group per round
-  on average (pending groups divided by the number of `rounds`). Three is the
-  default, since every lane runs the project's Verify; another value (2..8)
-  needs a reason. Without
-  it, or with `Parallel: 1`, execution stays sequential, and an execution
-  cannot switch modes later, so decide before `execute:` starts.
+- `Parallel: N`: opt in when the schedule shows more than one group per
+  round on average (pending groups divided by the number of `rounds`), and set
+  N to its `suggested_parallel`: the widest round, capped by half this
+  machine's CPUs (every lane runs the project's Verify) and 8. A suggestion of
+  1 means stay sequential. Another N needs a reason. The plan's N is a
+  default: `execute: <slug> parallel: <K>` caps one execution differently.
+  Without `Parallel:`, or with `Parallel: 1`, execution stays sequential, and
+  an execution cannot switch modes later, so decide before `execute:` starts.
 - `Merge json:`: list the append-only shared JSON catalogs many groups add
   keys to (translation catalogs, registries). `hot_paths.conflicting` shows
   which shared patterns serialize groups; only key-additive JSON belongs here.

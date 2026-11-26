@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plan_file import (SLUG_RE, GitContext, Plan, PlanFileError, Task, git_context, git_output,
+from plan_file import (MAX_PARALLEL, SLUG_RE, GitContext, Plan, PlanFileError, Task, git_context, git_output,
                        Group, group_digest, group_message, group_message_error, lane_state_dir, mark_group_complete, mark_group_integrated,
                        message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
 from policy import org_repo
@@ -91,9 +91,11 @@ class Execution:
     integration_order: list[str] = field(default_factory=list)
     # Protocol 3: the task HEAD when execution started; the first integration starts from it.
     start_head: str | None = None
+    # Protocol 3: an execution's own cap on lanes in flight (`start --parallel`), replacing the plan's N.
+    lane_limit: int | None = None
 
 
-LANE_FIELDS = ('lanes', 'requeued', 'integration_order', 'start_head')
+LANE_FIELDS = ('lanes', 'requeued', 'integration_order', 'start_head', 'lane_limit')
 LANE_ENTRY = {'assignment': str, 'path': str, 'base': str, 'digest': str, 'status': str, 'exclusive': bool, 'attempt': int}
 LANE_STATUSES = {'dispatching', 'dispatched', 'integrating', 'requeueing'}
 # A lane integration's journaled intent moves through these phases, in order.
@@ -158,10 +160,13 @@ def validate_lane_fields(state: Execution) -> None:
     if not isinstance(state.integration_order, list) or any(not isinstance(x, str) or not x for x in state.integration_order) \
             or len(set(state.integration_order)) != len(state.integration_order):
         raise StateError('invalid integration order')
-    if state.group_protocol != 3 and (state.lanes or state.requeued or state.integration_order or state.start_head is not None):
+    if state.group_protocol != 3 and (state.lanes or state.requeued or state.integration_order or state.start_head is not None
+                                      or state.lane_limit is not None):
         raise StateError('lane state requires group protocol 3')
     if state.start_head is not None:
         string_value(state.start_head, 'execution start HEAD')
+    if state.lane_limit is not None and (type(state.lane_limit) is not int or not 1 <= state.lane_limit <= MAX_PARALLEL):
+        raise StateError(f'lane limit must be an integer from 1 to {MAX_PARALLEL}')
     for group_id, entry in state.lanes.items():
         for key, kind in LANE_ENTRY.items():
             if type(entry.get(key)) is not kind or (kind is str and not entry[key]):
@@ -448,10 +453,37 @@ def sync_branch(path: Path, *, runner: list[str], faur_data: dict[str, object] |
     return head
 
 
-def start(slug: str, *, runner: list[str], existing: str | None = None, recover_task_id: str | None = None) -> Execution:
+def lane_limit(plan: Plan, state: Execution) -> int:
+    """Lanes allowed in flight: the execution's `start --parallel` override, else the plan's `Parallel:`."""
+    return state.lane_limit if state.lane_limit is not None else plan.parallel
+
+
+def check_parallel_override(plan: Plan, parallel: int | None) -> None:
+    if parallel is None:
+        return
+    if plan.parallel < 2:
+        raise StateError('--parallel requires a plan with Parallel: N >= 2; a sequential plan cannot switch to lanes')
+    if not 1 <= parallel <= MAX_PARALLEL:
+        raise StateError(f'--parallel requires an integer from 1 to {MAX_PARALLEL}')
+
+
+def set_lane_limit(path: Path, plan: Plan, state: Execution, parallel: int | None) -> None:
+    """Record an execution's lane cap; the plan's N is the default and is never rewritten."""
+    if parallel is None:
+        return
+    value = None if parallel == plan.parallel else parallel
+    if value != state.lane_limit:
+        LOGGER.info('lane limit for this execution: %s (plan Parallel: %s)', parallel, plan.parallel)
+        state.lane_limit = value
+        save(path, state)
+
+
+def start(slug: str, *, runner: list[str], existing: str | None = None, recover_task_id: str | None = None,
+          parallel: int | None = None) -> Execution:
     path, context = resolve_plan(slug)
     with plan_lock(path):
         plan = read_plan(path, context, runtime=True)
+        check_parallel_override(plan, parallel)
         common = str(context.common_dir)
         if state_path(path).exists():
             state = load(path)
@@ -461,6 +493,7 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
                 if plan.digest != state.plan_digest:
                     raise StateError('plan drift since startup; state preserved')
                 check_identity(state, context)
+                set_lane_limit(path, plan, state, parallel)
                 return state
             if state.origin != str(Path.cwd().resolve()):
                 raise StateError('resume startup from its recorded origin directory')
@@ -556,6 +589,8 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
         state.records = import_completed(Path(state.identity.path), plan)
         if state.group_protocol == 3 and state.start_head is None:
             state.start_head = git_output(Path(state.identity.path), 'rev-parse', 'HEAD')
+        if parallel is not None:
+            state.lane_limit = None if parallel == plan.parallel else parallel
         state.plan_digest = plan.digest
         state.pending_digest = None
         state.phase = 'ready'
@@ -899,7 +934,8 @@ def lane_status(slug: str) -> dict[str, object]:
         if isinstance(intent, dict):
             # The intent holds records, evidence and the Markdown checkpoint; report only where it stands.
             lanes[group_id]['integration'] = {k: intent.get(k) for k in ('phase', 'mode', 'error')}
-    return {'parallel': plan.parallel, 'slots': max(0, plan.parallel - len(state.lanes)), 'lanes': lanes,
+    limit = lane_limit(plan, state)
+    return {'parallel': plan.parallel, 'limit': limit, 'slots': max(0, limit - len(state.lanes)), 'lanes': lanes,
             'requeued': state.requeued, 'integrated': state.integration_order, **lane_schedule(plan, state)}
 
 
@@ -1029,8 +1065,10 @@ def lane_dispatch(slug: str, group_id: str) -> dict[str, object]:
             if group_id not in schedule['ready']:
                 blockers = schedule['blocked'].get(group_id, [])
                 raise StateError(f'group {group_id} is not ready; blocked by: {", ".join(blockers) or "nothing dispatchable"}')
-            if len(state.lanes) >= plan.parallel:
-                raise StateError(f'{len(state.lanes)} lanes are in flight; Parallel: {plan.parallel} allows no more')
+            limit = lane_limit(plan, state)
+            if len(state.lanes) >= limit:
+                source = f'Parallel: {plan.parallel}' if state.lane_limit is None else f'the execution limit of {limit}'
+                raise StateError(f'{len(state.lanes)} lanes are in flight; {source} allows no more')
             try:
                 error = group_message_error(group, org=org_repo(worktree))
             except ValueError as exc:
@@ -1821,6 +1859,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')
             p.add_argument('--existing', help='explicitly authorized existing faur worktree name')
             p.add_argument('--recover-task-id', help='explicit immutable ID for unacknowledged creation recovery')
+            p.add_argument('--parallel', type=int, help="lanes in flight for this execution, overriding a parallel plan's N")
         if name in {'begin', 'complete', 'group-begin', 'group-release', 'group-complete', 'lane-dispatch', 'lane-integrate', 'lane-requeue'}:
             p.add_argument('--group', required=name.startswith(('group-', 'lane-')))
         if name in {'begin', 'complete', 'group-release', 'group-complete', 'lane-integrate', 'lane-requeue'}:
@@ -1846,7 +1885,8 @@ def main(argv: list[str] | None = None) -> int:
             sync_branch(Path(identity.path), runner=runner, faur_data=data)
             return 0
         if args.operation == 'start':
-            state = start(args.slug, runner=json_strings(args.faur_argv, 'faur argv'), existing=args.existing, recover_task_id=args.recover_task_id)
+            state = start(args.slug, runner=json_strings(args.faur_argv, 'faur argv'), existing=args.existing, recover_task_id=args.recover_task_id,
+                          parallel=args.parallel)
         elif args.operation == 'group-next':
             print(json.dumps(group_next(args.slug), sort_keys=True))
             return 0

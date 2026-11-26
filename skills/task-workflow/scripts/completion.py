@@ -706,11 +706,12 @@ def report(slug: str, *, markdown: bool = False) -> str:
             # In-flight lanes without their bulky integration intents; requeued groups carry their hints.
             lanes = {g: {k: v for k, v in e.items() if k not in {'integration', 'requeue'}}
                      | {'integration_phase': (e.get('integration') or {}).get('phase')} for g, e in state.lanes.items()}
-            facts.update(lanes=lanes, requeued=state.requeued, integration_order=state.integration_order)
+            facts.update(lanes=lanes, requeued=state.requeued, integration_order=state.integration_order,
+                         lane_limit=runtime.lane_limit(plan, state))
         if markdown:
             group_summary = f'Pending groups: {len(facts["pending_groups"])}. Checkpoints: {len(state.group_records)}.\n' if plan.groups else ''
             if state.group_protocol == 3:
-                group_summary += (f'Lanes in flight: {", ".join(f"{g} ({e["status"]})" for g, e in lanes.items()) or "none"}. '
+                group_summary += (f'Lane limit: {runtime.lane_limit(plan, state)}. Lanes in flight: {", ".join(f"{g} ({e["status"]})" for g, e in lanes.items()) or "none"}. '
                                   f'Requeued: {", ".join(state.requeued) or "none"}. '
                                   f'Integration order: {", ".join(state.integration_order) or "none"}.\n')
             commit_records = state.group_records if plan.squash else state.records
