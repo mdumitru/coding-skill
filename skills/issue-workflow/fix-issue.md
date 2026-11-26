@@ -91,7 +91,8 @@ Use the returned canonical path for every later command. In the worktree:
 1. Implement the fix, with a regression test where the repository has tests.
 2. Run the checks the repository's instructions declare for the touched area
    (tests, linters, type checks). Fix failures the change caused.
-3. Commit once, following the repository's commit policy; commit hooks run.
+3. Commit once, following the repository's commit policy, with no
+   issue-closing keyword (see `SKILL.md`); commit hooks run.
 
 If verification still fails for reasons the fix cannot address, or the fix
 turns out to need a decision or several commits, stop committing:

@@ -24,3 +24,8 @@ Both modes run autonomously: settle what the repository, its history, and its
 conventions answer, and ask the user only about genuinely unclear issue intent
 or product decisions. Neither mode comments on, labels, edits, or closes the
 issue itself; `fix-issue:` closes it only through the merged PR.
+
+Only the PR carries the closing keyword, which `faur pr --close` writes. Never
+put `Closes`, `Fixes`, or `Resolves #<number>` in a commit message or a plan
+group's `Body:`: `faur pr` copies a lone commit's body into the PR, so the
+line would appear twice.
