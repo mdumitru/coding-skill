@@ -37,6 +37,7 @@ class GroupContextTests(unittest.TestCase):
             self.assertEqual(first.stdout, second.stdout)
             output = json.loads(first.stdout)
             self.assertEqual(output['identity']['path'], str(self.repo))
+            self.assertEqual(output['worktree'], str(self.repo))
             self.assertEqual(output['plan_path'], str(self.plan))
             self.assertEqual(output['assignment']['assignment'], token)
             self.assertIn('persist results', output['shared_context'])

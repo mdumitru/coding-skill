@@ -6,17 +6,20 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plan_file import (GitContext, Plan, PlanFileError, Task, git_context, git_output,
-                       Group, group_message_error, mark_group_complete, message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
+from plan_file import (SLUG_RE, GitContext, Plan, PlanFileError, Task, git_context, git_output,
+                       Group, group_digest, group_message_error, lane_state_dir, mark_group_complete, message_error, successful_evidence, json_strings, parse_plan, read_plan, replace_plan, resolve_plan, set_identity)
 from policy import org_repo
-from state_io import StateError, atomic_write, plan_lock
+from state_io import StateError, atomic_write, exclusive_lock, lanes_root, plan_lock, plan_lanes_dir
 
 LOGGER = logging.getLogger('workflow')
 
@@ -80,6 +83,31 @@ class Execution:
     group_protocol: int = 0
     active_group: ActiveGroup | None = None
     group_records: list[dict[str, object]] = field(default_factory=list)
+    # Protocol 3 (parallel lanes): in-flight lanes and requeued groups by group ID, and the order groups landed.
+    lanes: dict[str, dict[str, object]] = field(default_factory=dict)
+    requeued: dict[str, dict[str, object]] = field(default_factory=dict)
+    integration_order: list[str] = field(default_factory=list)
+
+
+LANE_FIELDS = ('lanes', 'requeued', 'integration_order')
+LANE_ENTRY = {'assignment': str, 'path': str, 'base': str, 'digest': str, 'status': str, 'exclusive': bool, 'attempt': int}
+LANE_STATUSES = {'dispatching', 'dispatched'}
+LANE_PHASES = {'assigned', 'released', 'squashing', 'verified'}
+
+
+@dataclass
+class LaneState:
+    """One lane's own journal: its active child, child records and group phase."""
+    schema_version: int
+    plan_path: str
+    group_id: str
+    assignment: str
+    path: str
+    base: str
+    digest: str
+    active: ActiveTask | None = None
+    records: list[dict[str, object]] = field(default_factory=list)
+    active_group: ActiveGroup | None = None
 
 
 def object_value(value: object, description: str) -> dict[str, object]:
@@ -105,7 +133,33 @@ def state_path(plan: Path) -> Path:
 
 
 def save(plan: Path, state: Execution) -> None:
-    atomic_write(state_path(plan), json.dumps(asdict(state), sort_keys=True, indent=2) + '\n')
+    data = asdict(state)
+    if state.group_protocol != 3:
+        # Sequential journals keep their exact shape; lane fields exist only under protocol 3.
+        for key in LANE_FIELDS:
+            if not data[key]:
+                data.pop(key)
+    atomic_write(state_path(plan), json.dumps(data, sort_keys=True, indent=2) + '\n')
+
+
+def validate_lane_fields(state: Execution) -> None:
+    for key in ('lanes', 'requeued'):
+        value = object_value(getattr(state, key), key)
+        if any(not isinstance(v, dict) for v in value.values()):
+            raise StateError(f'invalid {key} entries')
+    if not isinstance(state.integration_order, list) or any(not isinstance(x, str) or not x for x in state.integration_order) \
+            or len(set(state.integration_order)) != len(state.integration_order):
+        raise StateError('invalid integration order')
+    if state.group_protocol != 3 and (state.lanes or state.requeued or state.integration_order):
+        raise StateError('lane state requires group protocol 3')
+    for group_id, entry in state.lanes.items():
+        for key, kind in LANE_ENTRY.items():
+            if type(entry.get(key)) is not kind or (kind is str and not entry[key]):
+                raise StateError(f'lane {group_id} has an invalid {key}')
+        if entry['status'] not in LANE_STATUSES or entry['attempt'] < 1 or not Path(str(entry['path'])).is_absolute():
+            raise StateError(f'lane {group_id} has an invalid status, attempt or path')
+    if set(state.lanes) & set(state.integration_order):
+        raise StateError('an integrated group still has a lane')
 
 
 def load(plan: Path) -> Execution:
@@ -117,8 +171,9 @@ def load(plan: Path) -> Execution:
         active = ActiveTask(**object_value(data.pop('active'), 'active task')) if data.get('active') is not None else data.pop('active', None)
         active_group = ActiveGroup(**object_value(data.pop('active_group'), 'active group')) if data.get('active_group') is not None else data.pop('active_group', None)
         state = Execution(**data, identity=identity, active=active, active_group=active_group)
-        if type(state.group_protocol) is not int or state.group_protocol not in {0, 1, 2}:
+        if type(state.group_protocol) is not int or state.group_protocol not in {0, 1, 2, 3}:
             raise StateError('unsupported execution group protocol')
+        validate_lane_fields(state)
         if not isinstance(state.group_records, list) or any(not isinstance(x, dict) for x in state.group_records):
             raise StateError('invalid group records')
         if active_group:
@@ -151,6 +206,63 @@ def load(plan: Path) -> Execution:
         return state
     except (OSError, ValueError, TypeError) as exc:
         raise StateError(f'cannot read execution state: {exc}') from exc
+
+
+def lane_state_path(plan: Path, group_id: str) -> Path:
+    directory = lane_state_dir(plan)
+    if directory.is_symlink() or directory.resolve().parent != state_path(plan).parent:
+        raise StateError('lane state directory escapes canonical plan root')
+    path = directory / f'{group_id}.json'
+    if path.is_symlink():
+        raise StateError('lane state file is a symlink')
+    return path
+
+
+@contextmanager
+def lane_lock(plan: Path, group_id: str) -> Iterator[None]:
+    """Per-lane lock; taken after the plan lock when both are needed, never before it."""
+    path = lane_state_path(plan, group_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_lock(path.with_suffix('.lock'), f'lane {group_id}', plan=str(plan), group=group_id):
+        yield
+
+
+def save_lane(plan: Path, lane: LaneState) -> None:
+    atomic_write(lane_state_path(plan, lane.group_id), json.dumps(asdict(lane), sort_keys=True, indent=2) + '\n')
+
+
+def load_lane(plan: Path, group_id: str) -> LaneState:
+    try:
+        data = object_value(json.loads(lane_state_path(plan, group_id).read_text()), 'lane state')
+        if type(data.get('schema_version')) is not int or data.get('schema_version') != 1 \
+                or data.get('plan_path') != str(plan) or data.get('group_id') != group_id:
+            raise StateError('unsupported or mismatching lane state identity')
+        active = ActiveTask(**object_value(data.pop('active'), 'lane active task')) if data.get('active') is not None else data.pop('active', None)
+        group = ActiveGroup(**object_value(data.pop('active_group'), 'lane group')) if data.get('active_group') is not None else data.pop('active_group', None)
+        lane = LaneState(**data, active=active, active_group=group)
+        for label in ('assignment', 'path', 'base', 'digest'):
+            string_value(getattr(lane, label), f'lane {label}')
+        if not isinstance(lane.records, list) or any(not isinstance(x, dict) for x in lane.records):
+            raise StateError('invalid lane child records')
+        if group is None or group.group_id != group_id or group.assignment != lane.assignment or group.start_head != lane.base:
+            raise StateError('lane group phase does not match its lane')
+        if group.phase not in LANE_PHASES:
+            raise StateError('unknown lane group phase')
+        if not isinstance(group.evidence, list) or any(not isinstance(x, dict) for x in group.evidence):
+            raise StateError('invalid lane group evidence')
+        if active is not None:
+            if active.phase not in {'begun', 'committing', 'committed', 'no-change'}:
+                raise StateError('unknown lane child transaction phase')
+            string_value(active.task_id, 'lane active task ID')
+            string_value(active.start_head, 'lane active start HEAD')
+        return lane
+    except (OSError, ValueError, TypeError) as exc:
+        raise StateError(f'cannot read lane state: {exc}') from exc
+
+
+def lane_path(common_dir: str, slug: str, group_id: str) -> Path:
+    """`<lanes-root>/<repo-digest>/<slug>/<group-id>`; its sidecar sits beside it as `<group-id>.json`."""
+    return plan_lanes_dir(common_dir, slug) / group_id
 
 
 def run_faur(runner: list[str], cwd: Path, *args: str) -> dict[str, object]:
@@ -423,12 +535,17 @@ def start(slug: str, *, runner: list[str], existing: str | None = None, recover_
 
 
 def group_protocol(plan: Plan) -> int:
-    """0 flat, 1 grouped with verified child commits, 2 grouped with one squash commit per group."""
+    """0 flat, 1 grouped with verified child commits, 2 grouped with one squash commit per group,
+    3 squash groups run in parallel lanes (`Parallel: N` with N >= 2)."""
+    if plan.parallel >= 2:
+        return 3
     return (2 if plan.squash else 1) if plan.groups else 0
 
 
-def begin(slug: str, *, group_id: str | None = None, assignment: str | None = None) -> Execution:
+def begin(slug: str, *, group_id: str | None = None, assignment: str | None = None) -> Execution | LaneState:
     path, context = resolve_plan(slug)
+    if lane_protocol(path):
+        return lane_begin(path, context, group_id, assignment)
     with plan_lock(path):
         plan = read_plan(path, context, runtime=True)
         state = load(path)
@@ -457,7 +574,17 @@ def begin(slug: str, *, group_id: str | None = None, assignment: str | None = No
 
 
 def check_scope(plan: Plan, state: Execution, group_id: str | None,
-                assignment: str | None, task: Task | None = None) -> None:
+                assignment: str | None, task: Task | None = None, *, lane: LaneState | None = None) -> None:
+    if lane is not None:
+        # A lane works on its own group, wherever that group sits in plan order.
+        group = lane.active_group
+        if state.group_protocol != 3 or group is None or group.group_id != group_id or group.assignment != assignment:
+            raise StateError('wrong or stale lane assignment; use the token lane-dispatch returned')
+        if group.phase != 'assigned':
+            raise StateError('lane assignment is released or verified; child execution refused')
+        if task is not None and task.group_id != group.group_id:
+            raise StateError('worker cannot advance across its execution group boundary')
+        return
     if not plan.groups:
         if state.group_protocol or state.active_group or state.group_records or group_id or assignment:
             raise StateError('flat execution does not accept group assignments')
@@ -541,9 +668,11 @@ def assigned_group(plan: Plan, state: Execution, group_id: str, assignment: str)
     return group
 
 
-def group_release(slug: str, group_id: str, assignment: str) -> Execution:
+def group_release(slug: str, group_id: str, assignment: str) -> Execution | LaneState:
     """Coordinator calls only after its worker has returned; never replaces a token."""
     path, context = resolve_plan(slug)
+    if lane_protocol(path):
+        return lane_release(path, context, group_id, assignment)
     with plan_lock(path):
         plan = read_plan(path, context, runtime=True)
         state = load(path)
@@ -561,8 +690,10 @@ def group_release(slug: str, group_id: str, assignment: str) -> Execution:
         return state
 
 
-def group_complete(slug: str, group_id: str, assignment: str, *, accepted: bool) -> Execution:
+def group_complete(slug: str, group_id: str, assignment: str, *, accepted: bool) -> Execution | LaneState:
     path, context = resolve_plan(slug)
+    if lane_protocol(path):
+        return lane_group_complete(path, context, group_id, assignment, accepted=accepted)
     with plan_lock(path):
         plan = read_plan(path, context, runtime=True)
         state = load(path)
@@ -663,6 +794,411 @@ def group_complete(slug: str, group_id: str, assignment: str, *, accepted: bool)
             if state.active_group is not None:
                 state.active_group.error = str(exc)
                 save(path, state)
+            raise
+
+
+class LaneRefused(StateError):
+    """Dispatch refused a lane it was building; the half-made lane is removed."""
+
+
+def lane_coordinator(context: GitContext, plan: Plan, state: Execution) -> Path:
+    """Coordinator lane commands run from the task worktree on a ready protocol-3 journal."""
+    worktree = check_identity(state, context)
+    if state.group_protocol != 3:
+        raise StateError('lane commands require a Parallel plan (group protocol 3)')
+    if state.phase != 'ready' or state.pending_digest or plan.digest != state.plan_digest:
+        raise StateError('unresolved transaction or plan drift; preserve the lane journals')
+    if state.active or state.active_group:
+        raise StateError('protocol 3 runs children only inside lanes; resolve the sequential transaction first')
+    return worktree
+
+
+def lane_schedule(plan: Plan, state: Execution) -> dict[str, object]:
+    """Dispatchable groups under the conflict graph, the in-flight lanes and the exclusive rules."""
+    import schedule
+    graph = schedule.conflicts(plan)
+    integrated = set(state.integration_order)
+    in_flight = set(state.lanes)
+    done = integrated | {g.id for g in plan.groups if g.completed}
+    order = {g.id: i for i, g in enumerate(plan.groups)}
+    candidates = schedule.ready(plan, integrated, in_flight, graph=graph)
+    blocked: dict[str, list[str]] = {}
+    for group in plan.groups:
+        if group.id in done or group.id in in_flight or group.id in candidates:
+            continue
+        blocked[group.id] = sorted((n for n in graph.get(group.id, set())
+                                    if n in in_flight or (order[n] < order[group.id] and n not in done)), key=order.get)
+    exclusive_pending = [g.id for g in plan.groups if g.id in state.requeued and g.id not in in_flight and g.id not in done]
+    running_exclusive = sorted((g for g, e in state.lanes.items() if e['exclusive']), key=order.get)
+    ready_exclusive = [g for g in candidates if g in state.requeued]
+    if running_exclusive:
+        dispatchable: list[str] = []
+        blocked.update({g: running_exclusive for g in candidates})
+    elif ready_exclusive:
+        # A ready requeued group drains the lanes and then runs alone; nothing else starts meanwhile.
+        first = ready_exclusive[0]
+        dispatchable = [] if in_flight else [first]
+        blocked.update({g: [first] for g in candidates if g != first})
+        if in_flight:
+            blocked[first] = sorted(in_flight, key=order.get)
+    else:
+        dispatchable = candidates
+    return {'ready': dispatchable, 'blocked': blocked, 'exclusive_pending': exclusive_pending}
+
+
+def lane_status(slug: str) -> dict[str, object]:
+    """Read-only coordinator view: in-flight lanes, ready and blocked groups, pending exclusive groups, N."""
+    path, context = resolve_plan(slug)
+    plan = read_plan(path, context, runtime=True)
+    state = load(path)
+    lane_coordinator(context, plan, state)
+    lanes: dict[str, dict[str, object]] = {}
+    for group_id, entry in state.lanes.items():
+        journal = lane_state_path(path, group_id)
+        lane = load_lane(path, group_id) if journal.exists() else None
+        lanes[group_id] = {**entry, 'phase': lane.active_group.phase if lane and lane.active_group else None,
+                           'commit': lane.active_group.commit if lane and lane.active_group else None}
+    return {'parallel': plan.parallel, 'slots': max(0, plan.parallel - len(state.lanes)), 'lanes': lanes,
+            'requeued': state.requeued, 'integrated': state.integration_order, **lane_schedule(plan, state)}
+
+
+def worktree_entries(cwd: Path) -> dict[Path, dict[str, str]]:
+    """`git worktree list --porcelain` as {resolved path: attributes}."""
+    entries: dict[Path, dict[str, str]] = {}
+    current: dict[str, str] | None = None
+    for line in git_output(cwd, 'worktree', 'list', '--porcelain').splitlines():
+        if line.startswith('worktree '):
+            current = {}
+            entries[Path(line.removeprefix('worktree ')).resolve()] = current
+        elif current is not None and line:
+            key, _, value = line.partition(' ')
+            current[key] = value
+    return entries
+
+
+def lane_sidecar_path(lane: Path) -> Path:
+    return lane.parent / f'{lane.name}.json'
+
+
+def lane_directory(lane: Path) -> None:
+    """Create the private lane parents, refusing symlinked components below the lanes root."""
+    root = lanes_root()
+    for directory in (root.parent, root, lane.parent.parent, lane.parent):
+        if directory.is_symlink():
+            raise StateError(f'refusing symlinked lane directory: {directory}')
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def link_lane(worktree: Path, lane: Path, links: list[str]) -> None:
+    """Symlink each Lane links entry from the task worktree; each must exist there and be ignored in the lane."""
+    for link in links:
+        source, target = worktree / link, lane / link
+        if not source.exists():
+            raise LaneRefused(f'Lane links entry {link} is missing in the task worktree {worktree}')
+        if target.is_symlink():
+            if os.readlink(target) != str(source):
+                raise LaneRefused(f'Lane links entry {link} already links elsewhere in the lane')
+        elif target.exists():
+            raise LaneRefused(f'Lane links entry {link} already exists in the lane; it must be untracked and ignored')
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(source, target)
+        result = subprocess.run(['git', 'check-ignore', '-q', '--', link], cwd=lane, capture_output=True, text=True)
+        if result.returncode == 1:
+            raise LaneRefused(f'Lane links entry {link} is not Git-ignored in the lane; ignore it without a trailing '
+                              'slash (a directory-only pattern does not match a symlink)')
+        if result.returncode:
+            raise StateError(f'git check-ignore failed for {link}: {result.stderr.strip()}')
+
+
+def remove_lane(plan: Path, worktree: Path, group_id: str, lane: Path, links: list[str]) -> None:
+    """Remove a lane worktree, its links, sidecar and journal; never follow a link into the task worktree."""
+    for link in links:
+        target = lane / link
+        if target.is_symlink():
+            target.unlink()
+    if lane.resolve() in worktree_entries(worktree):
+        sync_git(worktree, 'worktree', 'remove', '--force', str(lane))
+    elif lane.is_dir() and not any(lane.iterdir()):
+        lane.rmdir()
+    elif lane.exists() or lane.is_symlink():
+        raise StateError(f'unregistered lane directory is not empty; review it: {lane}')
+    lane_sidecar_path(lane).unlink(missing_ok=True)
+    lane_state_path(plan, group_id).unlink(missing_ok=True)
+
+
+def create_lane(path: Path, plan: Plan, state: Execution, worktree: Path, group_id: str, entry: dict[str, object]) -> None:
+    """Each step is idempotent, so a repeated dispatch resumes an interrupted one."""
+    lane, base, token = Path(str(entry['path'])), str(entry['base']), str(entry['assignment'])
+    lane_directory(lane)
+    registered = worktree_entries(worktree).get(lane.resolve())
+    if registered is None:
+        if lane.exists() or lane.is_symlink():
+            raise StateError(f'leftover lane directory blocks dispatch; review and remove it: {lane}')
+        sync_git(worktree, 'worktree', 'add', '--detach', str(lane), base)
+    elif 'detached' not in registered or registered.get('HEAD') != base:
+        raise StateError(f'registered lane is not a detached worktree at its base: {lane}')
+    sidecar = {'plan_path': str(path), 'common_dir': state.common_dir, 'slug': path.stem,
+               'group_id': group_id, 'assignment': token}
+    atomic_write(lane_sidecar_path(lane), json.dumps(sidecar, sort_keys=True, indent=2) + '\n')
+    link_lane(worktree, lane, plan.lane_links)
+    with lane_lock(path, group_id):
+        if lane_state_path(path, group_id).exists():
+            if load_lane(path, group_id).assignment != token:
+                raise StateError(f'lane journal for {group_id} belongs to another assignment')
+        else:
+            save_lane(path, LaneState(1, str(path), group_id, token, str(lane), base, str(entry['digest']),
+                                      active_group=ActiveGroup(group_id, token, base)))
+
+
+def lane_report(group_id: str, entry: dict[str, object], state: Execution) -> dict[str, object]:
+    return {'group_id': group_id, **entry, 'hint': state.requeued.get(group_id)}
+
+
+def lane_dispatch(slug: str, group_id: str) -> dict[str, object]:
+    """Create a detached lane for one ready group and return its token; a repeat returns the same lane."""
+    path, context = resolve_plan(slug)
+    with plan_lock(path):
+        plan = read_plan(path, context, runtime=True)
+        state = load(path)
+        worktree = lane_coordinator(context, plan, state)
+        entry = state.lanes.get(group_id)
+        if entry is None:
+            group = plan.group(group_id)
+            if group is None:
+                raise StateError(f'unknown group: {group_id}')
+            if group.completed or group_id in state.integration_order:
+                raise StateError(f'group {group_id} is already integrated')
+            schedule = lane_schedule(plan, state)
+            if group_id not in schedule['ready']:
+                blockers = schedule['blocked'].get(group_id, [])
+                raise StateError(f'group {group_id} is not ready; blocked by: {", ".join(blockers) or "nothing dispatchable"}')
+            if len(state.lanes) >= plan.parallel:
+                raise StateError(f'{len(state.lanes)} lanes are in flight; Parallel: {plan.parallel} allows no more')
+            try:
+                error = group_message_error(group, org=org_repo(worktree))
+            except ValueError as exc:
+                raise StateError(str(exc)) from exc
+            if error:
+                raise StateError(f'{error}; revise the plan before dispatching')
+            if in_progress(worktree) or not clean(worktree):
+                raise StateError('dispatch requires a clean task worktree without Git operations in progress')
+            lane = lane_path(state.common_dir, slug, group_id)
+            if lane.exists() or lane.is_symlink() or lane_sidecar_path(lane).exists() or lane_state_path(path, group_id).exists():
+                raise StateError(f'leftover lane state blocks dispatch of {group_id}; review and remove it: {lane}')
+            requeued = state.requeued.get(group_id)
+            entry = {'assignment': uuid.uuid4().hex, 'path': str(lane), 'base': git_output(worktree, 'rev-parse', 'HEAD'),
+                     'digest': group_digest(plan, group_id), 'status': 'dispatching',
+                     'exclusive': requeued is not None, 'attempt': 1 + (int(requeued.get('attempt', 1)) if requeued else 0)}
+            state.lanes[group_id] = entry
+            # Journal the lane before creating it, so an interruption resumes instead of leaking it.
+            save(path, state)
+        if entry['status'] == 'dispatching':
+            try:
+                create_lane(path, plan, state, worktree, group_id, entry)
+            except (StateError, OSError, PlanFileError) as exc:
+                try:
+                    remove_lane(path, worktree, group_id, Path(str(entry['path'])), plan.lane_links)
+                except (StateError, OSError) as cleanup:
+                    raise StateError(f'{exc}; removing the half-made lane also failed, lane journal kept: {cleanup}') from exc
+                del state.lanes[group_id]
+                save(path, state)
+                raise
+            entry['status'] = 'dispatched'
+            save(path, state)
+            LOGGER.info('dispatched %s into %s', group_id, entry['path'])
+        return lane_report(group_id, entry, state)
+
+
+def lane_protocol(path: Path) -> bool:
+    """True when the plan's journal runs protocol 3; any unreadable journal takes the sequential path."""
+    try:
+        data = json.loads(state_path(path).read_text())
+    except (OSError, ValueError, StateError):
+        return False
+    return isinstance(data, dict) and data.get('group_protocol') == 3
+
+
+def lane_group_name(group_id: str | None) -> str:
+    """A lane group ID is a slug before it names any lock or journal file."""
+    if not isinstance(group_id, str) or not SLUG_RE.fullmatch(group_id):
+        raise StateError('protocol 3 requires --group and --assignment from lane-dispatch')
+    return group_id
+
+
+@dataclass
+class LaneScope:
+    plan: Plan
+    state: Execution
+    lane: LaneState
+    group: Group
+    worktree: Path
+    task_worktree: Path
+
+
+def lane_plan_unchanged(path: Path, context: GitContext, lane: LaneState) -> bool:
+    """Only this lane's group digest counts: other groups being checked or revised is not drift."""
+    return group_digest(read_plan(path, context, runtime=True), lane.group_id) == lane.digest
+
+
+def lane_scope(path: Path, context: GitContext, group_id: str | None, assignment: str | None,
+               *, from_lane: bool = True) -> LaneScope:
+    """Check the token, task identity, lane registration and group digest; hold the lane lock.
+
+    The plan lock is never taken: the plan is read once and compared by group digest only.
+    """
+    group_id = lane_group_name(group_id)
+    state = load(path)
+    entry = state.lanes.get(group_id)
+    if state.group_protocol != 3 or entry is None or entry['assignment'] != assignment or entry['status'] != 'dispatched':
+        raise StateError('wrong or stale lane assignment; use the token lane-dispatch returned')
+    task_worktree = check_identity(state, context, require_cwd=False)
+    worktree = Path(str(entry['path']))
+    cwd = Path.cwd().resolve()
+    if from_lane and not cwd.is_relative_to(worktree):
+        raise StateError(f'run lane operations from the lane, not the task worktree: {worktree}')
+    if not from_lane and not (cwd.is_relative_to(worktree) or cwd.is_relative_to(task_worktree)):
+        raise StateError(f'run this command from the task worktree or the lane: {worktree}')
+    if cwd.is_relative_to(worktree) and (context.lane is None or context.lane.group_id != group_id
+                                         or context.lane.assignment != assignment):
+        raise StateError('lane sidecar does not match this assignment')
+    registered = worktree_entries(task_worktree).get(worktree.resolve())
+    if registered is None or 'detached' not in registered:
+        raise StateError(f'lane is not a registered detached worktree of this repository: {worktree}')
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', str(entry['base']), 'HEAD'],
+                      cwd=worktree, capture_output=True).returncode:
+        raise StateError('lane HEAD does not descend from its recorded base')
+    lane = load_lane(path, group_id)
+    if (lane.assignment, lane.path, lane.base, lane.digest) != (assignment, str(worktree), entry['base'], entry['digest']):
+        raise StateError('lane journal disagrees with the dispatched lane')
+    plan = read_plan(path, context, runtime=True)
+    group = plan.group(group_id)
+    if group is None or group.completed:
+        raise StateError(f'lane group {group_id} is missing or already checked in the plan')
+    if group_digest(plan, group_id) != lane.digest:
+        raise StateError('lane group plan drift since dispatch; lane journal preserved')
+    return LaneScope(plan, state, lane, group, worktree, task_worktree)
+
+
+def lane_begin(path: Path, context: GitContext, group_id: str | None, assignment: str | None) -> LaneState:
+    with lane_lock(path, lane_group_name(group_id)):
+        scope = lane_scope(path, context, group_id, assignment)
+        lane, worktree = scope.lane, scope.worktree
+        done = {r.get('task_id') for r in lane.records}
+        task = next((t for t in scope.plan.tasks if t.group_id == scope.group.id and t.id not in done), None)
+        if lane.active is not None:
+            task = next((t for t in scope.plan.tasks if t.id == lane.active.task_id), None)
+        check_scope(scope.plan, scope.state, group_id, assignment, task, lane=lane)
+        if task is None:
+            raise StateError('worker cannot advance across its execution group boundary; every lane child is complete')
+        if lane.active:
+            return lane
+        if not clean(worktree) or in_progress(worktree):
+            raise StateError('begin requires a clean lane without Git operations in progress')
+        lane.active = ActiveTask(task.id, git_output(worktree, 'rev-parse', 'HEAD'))
+        save_lane(path, lane)
+        return lane
+
+
+def lane_chain(worktree: Path, scope: LaneScope, *, head: str | None) -> None:
+    """Child records cover the group in order, contiguous from the lane base, ending at head when given."""
+    from completion import record_valid
+    lane = scope.lane
+    if [r.get('task_id') for r in lane.records] != scope.group.task_ids:
+        raise StateError('release requires every assigned child complete, in plan order')
+    previous = lane.base
+    tasks = {t.id: t for t in scope.plan.tasks}
+    for record in lane.records:
+        if record.get('start_head') != previous:
+            raise StateError('lane child commit chain is not contiguous')
+        if head is not None:
+            record_valid(worktree, tasks[str(record['task_id'])], record)
+        previous = str(record.get('end_head'))
+    if head is not None and previous != head:
+        raise StateError('unrecorded commits follow the lane child chain')
+
+
+def lane_release(path: Path, context: GitContext, group_id: str | None, assignment: str | None) -> LaneState:
+    with lane_lock(path, lane_group_name(group_id)):
+        scope = lane_scope(path, context, group_id, assignment)
+        lane = scope.lane
+        if lane.active is not None:
+            raise StateError('child transaction remains active; finish that exact child first')
+        if lane.active_group.phase not in {'assigned', 'released'}:
+            raise StateError('assignment cannot be released in its current phase')
+        if not clean(scope.worktree) or in_progress(scope.worktree):
+            raise StateError('release requires a clean lane without Git operations')
+        lane_chain(scope.worktree, scope, head=git_output(scope.worktree, 'rev-parse', 'HEAD'))
+        lane.active_group.phase = 'released'
+        save_lane(path, lane)
+        return lane
+
+
+def lane_group_complete(path: Path, context: GitContext, group_id: str | None, assignment: str | None,
+                        *, accepted: bool) -> LaneState:
+    """Verify and squash inside the lane, then journal `verified`; integration writes the Markdown later."""
+    from completion import squash, verification
+    with lane_lock(path, lane_group_name(group_id)):
+        scope = lane_scope(path, context, group_id, assignment)
+        lane, worktree, group = scope.lane, scope.worktree, scope.group
+        active = lane.active_group
+        assert active is not None
+        if lane.active is not None:
+            raise StateError('group completion requires no active child transaction')
+        if not accepted:
+            raise StateError('judge group Done when and pass --accepted before checkpointing')
+        if active.phase == 'verified':
+            return lane
+        if active.phase not in {'released', 'squashing'}:
+            raise StateError('wait for worker return then group-release before checkpointing')
+        if in_progress(worktree):
+            raise StateError('group operation requires a lane without Git operations')
+        try:
+            if active.phase == 'released':
+                head = git_output(worktree, 'rev-parse', 'HEAD')
+                if not clean(worktree):
+                    raise StateError('group operation requires a clean lane')
+                lane_chain(worktree, scope, head=head)
+                error = group_message_error(group, org=org_repo(worktree))
+                if error:
+                    raise StateError(f'{error}; revise the group Commit')
+                active.error = None
+                active.evidence = []
+                for argv in group.verify:
+                    entry = verification(argv, worktree)
+                    active.evidence.append(entry)
+                    save_lane(path, lane)
+                    if not lane_plan_unchanged(path, context, lane) or git_output(worktree, 'rev-parse', 'HEAD') != head:
+                        raise StateError('group verification changed plan or HEAD; preserve journal')
+                    if not clean(worktree) or in_progress(worktree):
+                        raise StateError('group verification mutated the lane; review changes before retry')
+                    if entry['exit_code'] != 0:
+                        raise StateError(f'group verification failed for {argv}: {entry.get("stderr", "")}')
+                active.wip_head = head
+                active.tree = git_output(worktree, 'rev-parse', 'HEAD^{tree}')
+                active.commit = None
+                active.phase = 'squashing'
+                save_lane(path, lane)
+            if not successful_evidence(group.verify, active.evidence):
+                raise StateError('squash requires the journaled successful group evidence')
+            lane_chain(worktree, scope, head=None)
+            try:
+                commit = squash(worktree, active, group)
+            except StateError:
+                if git_output(worktree, 'rev-parse', 'HEAD') == active.wip_head:
+                    # The WIP chain is restored; a fix-up child or a revised Commit comes next.
+                    active.phase = 'released'
+                    active.wip_head = active.tree = None
+                raise
+            active.commit = commit
+            active.end_head = git_output(worktree, 'rev-parse', 'HEAD')
+            active.phase = 'verified'
+            save_lane(path, lane)
+            LOGGER.info('lane %s verified at %s', group_id, commit)
+            return lane
+        except (StateError, OSError, PlanFileError, subprocess.CalledProcessError, ValueError) as exc:
+            active.error = str(exc)
+            save_lane(path, lane)
             raise
 
 
@@ -790,15 +1326,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='operation', required=True)
     sync = sub.add_parser('sync', help='fetch remotes and fast-forward the current worktree before planning')
     sync.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')
-    for name in ('start', 'begin', 'complete', 'audit', 'report', 'revise', 'group-next', 'group-begin', 'group-release', 'group-complete'):
+    for name in ('start', 'begin', 'complete', 'audit', 'report', 'revise', 'group-next', 'group-begin', 'group-release', 'group-complete',
+                 'lane-status', 'lane-dispatch'):
         p = sub.add_parser(name)
         p.add_argument('slug')
         if name == 'start':
             p.add_argument('--faur-argv', default='["faur", "worktree"]', help='JSON executable argv prefix')
             p.add_argument('--existing', help='explicitly authorized existing faur worktree name')
             p.add_argument('--recover-task-id', help='explicit immutable ID for unacknowledged creation recovery')
-        if name in {'begin', 'complete', 'group-begin', 'group-release', 'group-complete'}:
-            p.add_argument('--group', required=name.startswith('group-'))
+        if name in {'begin', 'complete', 'group-begin', 'group-release', 'group-complete', 'lane-dispatch'}:
+            p.add_argument('--group', required=name.startswith(('group-', 'lane-')))
         if name in {'begin', 'complete', 'group-release', 'group-complete'}:
             p.add_argument('--assignment', required=name.startswith('group-'))
         if name == 'group-complete':
@@ -825,6 +1362,10 @@ def main(argv: list[str] | None = None) -> int:
             state = start(args.slug, runner=json_strings(args.faur_argv, 'faur argv'), existing=args.existing, recover_task_id=args.recover_task_id)
         elif args.operation == 'group-next':
             print(json.dumps(group_next(args.slug), sort_keys=True))
+            return 0
+        elif args.operation in {'lane-status', 'lane-dispatch'}:
+            result = lane_status(args.slug) if args.operation == 'lane-status' else lane_dispatch(args.slug, args.group)
+            print(json.dumps(result, sort_keys=True))
             return 0
         elif args.operation == 'group-begin':
             state = group_begin(args.slug, args.group)

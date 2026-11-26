@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workflow
 from completion import validate_groups, validate_prefix
-from plan_file import Plan, PlanFileError, Task, read_plan, resolve_plan, visible_lines
+from plan_file import GitContext, Group, Plan, PlanFileError, Task, read_plan, resolve_plan, visible_lines
 from state_io import StateError
 
 LOGGER = logging.getLogger('group-context')
@@ -78,6 +78,8 @@ class WorkerContext:
     previous_tasks: list[CompletionFact]
     previous_groups: list[CompletionFact]
     limits: SummaryLimits
+    # Where the worker runs every command: the task worktree, or the lane under protocol 3.
+    worktree: str
 
 
 def shared_context(plan: Plan) -> str:
@@ -106,6 +108,8 @@ def context(slug: str, group_id: str, assignment: str, *, previous_limit: int = 
     if not 0 <= previous_limit <= 100:
         raise StateError('previous-limit must be between 0 and 100')
     path, git = resolve_plan(slug)
+    if workflow.lane_protocol(path):
+        return lane_context(path, git, slug, group_id, assignment, previous_limit=previous_limit)
     lock = path.parent / '.state' / f'{slug}.lock'
     if lock.exists() or lock.is_symlink():
         raise StateError(f'workflow is locked: {lock}; wait for the current operation, preserve stale lock evidence')
@@ -132,6 +136,17 @@ def context(slug: str, group_id: str, assignment: str, *, previous_limit: int = 
     children = [t for t in plan.tasks if t.group_id == group_id and not t.completed]
     tasks = [WorkerTask(t.id, t.title, group_id, t.commit, t.paths, t.verify, t.done_when,
                         t.line + 1, task_instructions(plan, t), t.body) for t in children]
+    result = build(slug, path, journal_path, plan, state, active, state.active.task_id if state.active else None,
+                   group, tasks, previous_limit, state.identity.path)
+    if path.read_text(encoding='utf-8') != plan.content or journal_path.read_bytes() != snapshot or lock.exists():
+        raise StateError('workflow changed while reading context; retry after the current operation')
+    return result
+
+
+def build(slug: str, path: Path, journal_path: Path, plan: Plan, state: workflow.Execution,
+          assignment: workflow.ActiveGroup, active_task: str | None, group: Group, tasks: list[WorkerTask],
+          previous_limit: int, worktree: str) -> WorkerContext:
+    assert state.identity
     task_records = state.records[-previous_limit:] if previous_limit else []
     group_records = state.group_records[-previous_limit:] if previous_limit else []
     previous_tasks = [CompletionFact(str(r['task_id']), 'task', str(r['outcome']), str(r['end_head']), True)
@@ -146,15 +161,40 @@ def context(slug: str, group_id: str, assignment: str, *, previous_limit: int = 
     helpers = {name: str((scripts / name).resolve()) for name in ('workflow.py', 'plan_file.py', 'group_context.py')}
     helpers['execute_reference'] = str(scripts.parent / 'execute-workflow.md')
     # Group prose ends where its first child starts; drop prior verification output.
-    first_child = next(t.line for t in plan.tasks if t.group_id == group_id)
+    first_child = next(t.line for t in plan.tasks if t.group_id == group.id)
     group_lines = plan.content.splitlines()[group.line:first_child]
     group_instructions = '\n'.join(line for line in group_lines if not line.startswith('  - Evidence:')).rstrip()
-    result = WorkerContext(1, slug, str(path), str(journal_path), plan.digest, state.identity, helpers,
-                           active, state.active.task_id if state.active else None, shared_context(plan),
-                           GroupAcceptance(group.id, group.title, group.done_when, group.verify, group_instructions),
-                           tasks, previous_tasks, previous_groups, limits)
-    if path.read_text(encoding='utf-8') != plan.content or journal_path.read_bytes() != snapshot or lock.exists():
-        raise StateError('workflow changed while reading context; retry after the current operation')
+    return WorkerContext(1, slug, str(path), str(journal_path), plan.digest, state.identity, helpers,
+                         assignment, active_task, shared_context(plan),
+                         GroupAcceptance(group.id, group.title, group.done_when, group.verify, group_instructions),
+                         tasks, previous_tasks, previous_groups, limits, worktree)
+
+
+def lane_context(path: Path, git: GitContext, slug: str, group_id: str, assignment: str,
+                 *, previous_limit: int) -> WorkerContext:
+    """A lane handoff: the lane's remaining children, its journal, and the lane path as `worktree`."""
+    workflow.lane_group_name(group_id)
+    lane_journal = workflow.lane_state_path(path, group_id)
+    lock = lane_journal.with_suffix('.lock')
+    if lock.exists() or lock.is_symlink():
+        raise StateError(f'lane is locked: {lock}; wait for the current operation, preserve stale lock evidence')
+    snapshot = lane_journal.read_bytes() if lane_journal.exists() else b''
+    scope = workflow.lane_scope(path, git, group_id, assignment, from_lane=False)
+    lane, plan, state = scope.lane, scope.plan, scope.state
+    if lane.active and lane.active.phase != 'begun':
+        raise StateError('group handoff refused: complete the journaled lane child transaction before handing off')
+    if workflow.in_progress(scope.worktree) or not workflow.clean(scope.worktree):
+        raise StateError('group handoff requires a clean lane; retain and resolve pending edits first')
+    workflow.check_scope(plan, state, group_id, assignment, lane=lane)
+    done = {r.get('task_id') for r in lane.records}
+    children = [t for t in plan.tasks if t.group_id == group_id and t.id not in done]
+    tasks = [WorkerTask(t.id, t.title, group_id, t.commit, t.paths, t.verify, t.done_when,
+                        t.line + 1, task_instructions(plan, t), t.body) for t in children]
+    assert lane.active_group
+    result = build(slug, path, lane_journal, plan, state, lane.active_group,
+                   lane.active.task_id if lane.active else None, scope.group, tasks, previous_limit, str(scope.worktree))
+    if lane_journal.read_bytes() != snapshot or lock.exists():
+        raise StateError('lane changed while reading context; retry after the current operation')
     return result
 
 

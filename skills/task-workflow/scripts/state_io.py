@@ -2,12 +2,13 @@
 """Atomic UTF-8 state replacement and exclusive, evidence-preserving locks."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 
 
 class StateError(Exception):
@@ -67,3 +68,21 @@ def plan_lock(plan: Path) -> Iterator[None]:
     directory.mkdir(exist_ok=True)
     with exclusive_lock(directory / f'{plan.stem}.lock', 'plan', plan=str(plan)):
         yield
+
+
+def lanes_root(environment: Mapping[str, str] | None = None) -> Path:
+    """Lane worktrees live under the user's private state directory, outside every working tree."""
+    env = os.environ if environment is None else environment
+    raw = env.get('XDG_STATE_HOME', '')
+    base = Path(raw) if raw and Path(raw).is_absolute() else Path(env.get('HOME') or Path.home()) / '.local' / 'state'
+    return base.resolve() / 'coding-skill' / 'lanes'
+
+
+def repo_digest(common_dir: Path | str) -> str:
+    """First 16 hex characters of the sha256 of the resolved Git common directory."""
+    return hashlib.sha256(str(Path(common_dir).resolve()).encode()).hexdigest()[:16]
+
+
+def plan_lanes_dir(common_dir: Path | str, slug: str, environment: Mapping[str, str] | None = None) -> Path:
+    """`<lanes-root>/<repo-digest>/<slug>`: one lane worktree and one sidecar per dispatched group."""
+    return lanes_root(environment) / repo_digest(common_dir) / slug

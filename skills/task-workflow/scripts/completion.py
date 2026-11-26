@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -185,9 +186,187 @@ def finalize(slug: str, state: object, plan: Plan, record: dict[str, object]) ->
     return state
 
 
+def transact(worktree: Path, task: Task, active: object, *, save: Callable[[], None],
+             finalize: Callable[[dict[str, object]], object],
+             recorded: Callable[[dict[str, object]], object | None],
+             plan_unchanged: Callable[[], bool]) -> object:
+    """Verify, stage and commit one begun child; resumable at every journaled phase.
+
+    The caller owns the journal: `save` persists `active`, `finalize` records the
+    finished child, `recorded` adopts a completion its plan already shows, and
+    `plan_unchanged` detects plan drift during verification.
+    """
+    if runtime_in_progress(worktree):
+        raise StateError('Git operation in progress; completion refused')
+    head = git_output(worktree, 'rev-parse', 'HEAD')
+    if active.phase == 'no-change':
+        if head != active.start_head or not clean(worktree) or not evidence_valid(task, active.evidence):
+            raise StateError('no-change transaction drift; preserve journal')
+        record = {'task_id': task.id, 'outcome': 'no-change', 'start_head': head, 'end_head': head, 'tree': git_output(worktree, 'rev-parse', 'HEAD^{tree}'), 'evidence': active.evidence}
+        done = recorded(record)
+        if done is not None:
+            return done
+        return finalize(record)
+    if active.phase in {'committing', 'committed'}:
+        if active.tree is None or not evidence_valid(task, active.evidence):
+            raise StateError('incomplete commit transaction evidence')
+        if head != active.start_head:
+            facts = commit_facts(worktree, head)
+            parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
+            if parent != active.start_head or tree != active.tree or message != commit_message(task) or sorted(paths) != sorted(active.changes):
+                raise StateError('HEAD changed beyond expected commit; preserve journal for review')
+            active.commit = head
+            active.phase = 'committed'
+            save()
+        elif active.phase == 'committed':
+            raise StateError('recorded commit is missing or history was rewritten')
+        else:
+            # An interrupted commit must retain its exact intent. A known failed
+            # commit may instead be corrected on the same task paths, but the
+            # corrected content is reverified before replacing that intent.
+            current = inspect(worktree)
+            intent_matches = (
+                not current.unstaged
+                and current.paths == active.changes
+                and current.staged == active.changes
+                and git_output(worktree, 'write-tree') == active.tree
+            )
+            legacy_commit_failure = bool(
+                active.error and active.error.startswith('commit failed;')
+            )
+            if not intent_matches and not (
+                active.commit_failed or legacy_commit_failure
+            ):
+                raise StateError('staged tree drift since commit intent')
+            if not intent_matches:
+                guard(current, task, allow_partial=True)
+                if current.paths != active.changes:
+                    raise StateError(
+                        'failed-commit correction must preserve the original task paths'
+                    )
+                refreshed_evidence: list[dict[str, object]] = []
+                for argv in task.verify:
+                    entry = verification(argv, worktree)
+                    refreshed_evidence.append(entry)
+                    if entry['exit_code'] != 0:
+                        active.evidence = refreshed_evidence
+                        save()
+                        raise StateError(
+                            f'verification failed for {argv}: {entry.get("stderr", "")}'
+                        )
+                if not plan_unchanged():
+                    raise StateError('plan drift during failed-commit recovery')
+                after = inspect(worktree)
+                guard(after, task, allow_partial=True)
+                if after != current:
+                    raise StateError(
+                        'verification mutated task files/staging; review changes and retry'
+                    )
+                if git_output(worktree, 'rev-parse', 'HEAD') != active.start_head:
+                    raise StateError('verification changed HEAD')
+                subprocess.run(
+                    ['git', 'add', '--all', '--', *active.changes],
+                    cwd=worktree,
+                    check=True,
+                    capture_output=True,
+                )
+                staged = inspect(worktree)
+                guard(staged, task)
+                if (
+                    staged.unstaged
+                    or staged.paths != active.changes
+                    or staged.staged != active.changes
+                    or staged.content_digest != current.content_digest
+                ):
+                    raise StateError(
+                        'failed-commit correction drifted or staging is incomplete'
+                    )
+                active.evidence = refreshed_evidence
+                active.tree = git_output(worktree, 'write-tree')
+                active.error = None
+                active.commit_failed = False
+                save()
+        if active.phase == 'committed':
+            if not clean(worktree):
+                raise StateError('worktree changed after commit; preserve journal and changes')
+            record = {'task_id': task.id, 'outcome': active.commit, 'start_head': active.start_head, 'end_head': active.commit, 'tree': active.tree, 'evidence': active.evidence}
+            done = recorded(record)
+            if done is not None:
+                return done
+            return finalize(record)
+    elif head != active.start_head:
+        raise StateError('HEAD changed after begin; expected commit was not journaled')
+    changes = inspect(worktree)
+    guard(changes, task)
+    if active.phase == 'committing' and (changes.unstaged or changes.paths != active.changes or changes.staged != active.changes):
+        raise StateError('task changes drifted since commit intent')
+    if active.phase != 'committing':
+        active.evidence = []
+        active.error = None
+        for argv in task.verify:
+            entry = verification(argv, worktree)
+            active.evidence.append(entry)
+            save()
+            if entry['exit_code'] != 0:
+                raise StateError(f'verification failed for {argv}: {entry.get("stderr", "")}')
+        if not plan_unchanged():
+            raise StateError('plan drift during verification')
+        after = inspect(worktree)
+        guard(after, task)
+        if after != changes:
+            raise StateError('verification mutated task files/staging; review changes and retry')
+        if git_output(worktree, 'rev-parse', 'HEAD') != active.start_head:
+            raise StateError('verification changed HEAD')
+        if not changes.paths:
+            record = {'task_id': task.id, 'outcome': 'no-change', 'start_head': head, 'end_head': head, 'tree': git_output(worktree, 'rev-parse', 'HEAD^{tree}'), 'evidence': active.evidence}
+            active.phase = 'no-change'
+            # Journal no-change completion just like a committed transaction.
+            active.commit = head
+            save()
+            return finalize(record)
+        try:
+            error = message_error(task, org=org_repo(worktree))
+        except ValueError as exc:
+            raise StateError(str(exc)) from exc
+        if error:
+            raise StateError(f'{error}; revise the plan')
+        # Stage explicit known paths only. -- handles option-like filenames.
+        to_stage = [p for p in changes.paths if p not in changes.staged]
+        if to_stage:
+            subprocess.run(['git', 'add', '--all', '--', *to_stage], cwd=worktree, check=True, capture_output=True)
+        staged = inspect(worktree)
+        guard(staged, task)
+        if staged.unstaged or staged.paths != changes.paths or staged.staged != changes.paths or staged.content_digest != changes.content_digest:
+            raise StateError('changes drifted or staging is incomplete')
+        active.tree = git_output(worktree, 'write-tree')
+        active.changes = changes.paths
+        active.phase = 'committing'
+        save()
+    # Squash children are temporary WIP commits: hooks run once, on the group's squash commit.
+    no_verify = ['--no-verify'] if squash_child(task) else []
+    result = subprocess.run(['git', 'commit', *no_verify, '-m', commit_message(task)], cwd=worktree, capture_output=True, text=True)
+    if result.returncode:
+        active.commit_failed = True
+        raise StateError(f'commit failed; pending task and staged work retained: {result.stderr.strip()}')
+    commit = git_output(worktree, 'rev-parse', 'HEAD')
+    facts = commit_facts(worktree, commit)
+    parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
+    if parent != active.start_head or tree != active.tree or message != commit_message(task) or sorted(paths) != sorted(active.changes):
+        raise StateError('commit hook changed the expected commit; inspect journal')
+    active.commit = commit
+    active.phase = 'committed'
+    save()
+    if not clean(worktree):
+        raise StateError('commit hook changed worktree; completion not finalized')
+    record = {'task_id': task.id, 'outcome': commit, 'start_head': active.start_head, 'end_head': commit, 'tree': tree, 'evidence': active.evidence}
+    return finalize(record)
+
+
 def complete(slug: str, *, group_id: str | None = None, assignment: str | None = None) -> object:
     import workflow as runtime
     path, context = resolve_plan(slug)
+    if runtime.lane_protocol(path):
+        return lane_complete(path, context, group_id, assignment)
     with plan_lock(path):
         plan = read_plan(path, context, runtime=True)
         state = runtime.load(path)
@@ -203,187 +382,58 @@ def complete(slug: str, *, group_id: str | None = None, assignment: str | None =
             if plan.digest != state.plan_digest:
                 if not (active.phase in {'committed', 'no-change'} and task.completed and state.pending_digest == plan.digest):
                     raise StateError('plan drift; completion journal preserved')
-            if runtime.in_progress(worktree):
-                raise StateError('Git operation in progress; completion refused')
-            head = git_output(worktree, 'rev-parse', 'HEAD')
-            if active.phase == 'no-change':
-                if head != active.start_head or not runtime.clean(worktree) or not evidence_valid(task, active.evidence):
-                    raise StateError('no-change transaction drift; preserve journal')
-                record = {'task_id': task.id, 'outcome': 'no-change', 'start_head': head, 'end_head': head, 'tree': git_output(worktree, 'rev-parse', 'HEAD^{tree}'), 'evidence': active.evidence}
-                if task.completed:
-                    if task.outcome != 'no-change' or task.evidence != active.evidence:
-                        raise StateError('no-change Markdown disagrees with transaction')
+
+            def recorded(record: dict[str, object]) -> object | None:
+                """Markdown already holds this completion: adopt it into the journal."""
+                if not task.completed:
+                    return None
+                if task.outcome != record['outcome'] or task.evidence != record['evidence']:
+                    kind = 'no-change' if record['outcome'] == 'no-change' else 'completed'
+                    raise StateError(f'{kind} Markdown disagrees with transaction')
+                if not any(r.get('task_id') == task.id for r in state.records):
                     state.records.append(record)
-                    state.active = None
-                    state.plan_digest = plan.digest
-                    state.pending_digest = None
-                    runtime.save(path, state)
-                    return state
-                return finalize(slug, state, plan, record)
-            if active.phase in {'committing', 'committed'}:
-                if active.tree is None or not evidence_valid(task, active.evidence):
-                    raise StateError('incomplete commit transaction evidence')
-                if head != active.start_head:
-                    facts = commit_facts(worktree, head)
-                    parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
-                    if parent != active.start_head or tree != active.tree or message != commit_message(task) or sorted(paths) != sorted(active.changes):
-                        raise StateError('HEAD changed beyond expected commit; preserve journal for review')
-                    active.commit = head
-                    active.phase = 'committed'
-                    runtime.save(path, state)
-                elif active.phase == 'committed':
-                    raise StateError('recorded commit is missing or history was rewritten')
-                else:
-                    # An interrupted commit must retain its exact intent. A known failed
-                    # commit may instead be corrected on the same task paths, but the
-                    # corrected content is reverified before replacing that intent.
-                    current = inspect(worktree)
-                    intent_matches = (
-                        not current.unstaged
-                        and current.paths == active.changes
-                        and current.staged == active.changes
-                        and git_output(worktree, 'write-tree') == active.tree
-                    )
-                    legacy_commit_failure = bool(
-                        active.error and active.error.startswith('commit failed;')
-                    )
-                    if not intent_matches and not (
-                        active.commit_failed or legacy_commit_failure
-                    ):
-                        raise StateError('staged tree drift since commit intent')
-                    if not intent_matches:
-                        guard(current, task, allow_partial=True)
-                        if current.paths != active.changes:
-                            raise StateError(
-                                'failed-commit correction must preserve the original task paths'
-                            )
-                        refreshed_evidence: list[dict[str, object]] = []
-                        for argv in task.verify:
-                            entry = verification(argv, worktree)
-                            refreshed_evidence.append(entry)
-                            if entry['exit_code'] != 0:
-                                active.evidence = refreshed_evidence
-                                runtime.save(path, state)
-                                raise StateError(
-                                    f'verification failed for {argv}: {entry.get("stderr", "")}'
-                                )
-                        if path.read_text() != plan.content:
-                            raise StateError('plan drift during failed-commit recovery')
-                        after = inspect(worktree)
-                        guard(after, task, allow_partial=True)
-                        if after != current:
-                            raise StateError(
-                                'verification mutated task files/staging; review changes and retry'
-                            )
-                        if git_output(worktree, 'rev-parse', 'HEAD') != active.start_head:
-                            raise StateError('verification changed HEAD')
-                        subprocess.run(
-                            ['git', 'add', '--all', '--', *active.changes],
-                            cwd=worktree,
-                            check=True,
-                            capture_output=True,
-                        )
-                        staged = inspect(worktree)
-                        guard(staged, task)
-                        if (
-                            staged.unstaged
-                            or staged.paths != active.changes
-                            or staged.staged != active.changes
-                            or staged.content_digest != current.content_digest
-                        ):
-                            raise StateError(
-                                'failed-commit correction drifted or staging is incomplete'
-                            )
-                        active.evidence = refreshed_evidence
-                        active.tree = git_output(worktree, 'write-tree')
-                        active.error = None
-                        active.commit_failed = False
-                        runtime.save(path, state)
-                if active.phase == 'committed':
-                    if not runtime.clean(worktree):
-                        raise StateError('worktree changed after commit; preserve journal and changes')
-                    record = {'task_id': task.id, 'outcome': active.commit, 'start_head': active.start_head, 'end_head': active.commit, 'tree': active.tree, 'evidence': active.evidence}
-                    if task.completed:
-                        if task.outcome != active.commit or task.evidence != active.evidence:
-                            raise StateError('completed Markdown disagrees with transaction')
-                        if not any(r.get('task_id') == task.id for r in state.records):
-                            state.records.append(record)
-                        state.active = None
-                        state.plan_digest = plan.digest
-                        state.pending_digest = None
-                        runtime.save(path, state)
-                        return state
-                    return finalize(slug, state, plan, record)
-            elif head != active.start_head:
-                raise StateError('HEAD changed after begin; expected commit was not journaled')
-            changes = inspect(worktree)
-            guard(changes, task)
-            if active.phase == 'committing' and (changes.unstaged or changes.paths != active.changes or changes.staged != active.changes):
-                raise StateError('task changes drifted since commit intent')
-            if active.phase != 'committing':
-                active.evidence = []
-                active.error = None
-                for argv in task.verify:
-                    entry = verification(argv, worktree)
-                    active.evidence.append(entry)
-                    runtime.save(path, state)
-                    if entry['exit_code'] != 0:
-                        raise StateError(f'verification failed for {argv}: {entry.get("stderr", "")}')
-                if path.read_text() != plan.content:
-                    raise StateError('plan drift during verification')
-                after = inspect(worktree)
-                guard(after, task)
-                if after != changes:
-                    raise StateError('verification mutated task files/staging; review changes and retry')
-                if git_output(worktree, 'rev-parse', 'HEAD') != active.start_head:
-                    raise StateError('verification changed HEAD')
-                if not changes.paths:
-                    record = {'task_id': task.id, 'outcome': 'no-change', 'start_head': head, 'end_head': head, 'tree': git_output(worktree, 'rev-parse', 'HEAD^{tree}'), 'evidence': active.evidence}
-                    active.phase = 'no-change'
-                    # Journal no-change completion just like a committed transaction.
-                    active.commit = head
-                    runtime.save(path, state)
-                    return finalize(slug, state, plan, record)
-                try:
-                    error = message_error(task, org=org_repo(worktree))
-                except ValueError as exc:
-                    raise StateError(str(exc)) from exc
-                if error:
-                    raise StateError(f'{error}; revise the plan')
-                # Stage explicit known paths only. -- handles option-like filenames.
-                to_stage = [p for p in changes.paths if p not in changes.staged]
-                if to_stage:
-                    subprocess.run(['git', 'add', '--all', '--', *to_stage], cwd=worktree, check=True, capture_output=True)
-                staged = inspect(worktree)
-                guard(staged, task)
-                if staged.unstaged or staged.paths != changes.paths or staged.staged != changes.paths or staged.content_digest != changes.content_digest:
-                    raise StateError('changes drifted or staging is incomplete')
-                active.tree = git_output(worktree, 'write-tree')
-                active.changes = changes.paths
-                active.phase = 'committing'
+                state.active = None
+                state.plan_digest = plan.digest
+                state.pending_digest = None
                 runtime.save(path, state)
-            # Squash children are temporary WIP commits: hooks run once, on the group's squash commit.
-            no_verify = ['--no-verify'] if squash_child(task) else []
-            result = subprocess.run(['git', 'commit', *no_verify, '-m', commit_message(task)], cwd=worktree, capture_output=True, text=True)
-            if result.returncode:
-                active.commit_failed = True
-                raise StateError(f'commit failed; pending task and staged work retained: {result.stderr.strip()}')
-            commit = git_output(worktree, 'rev-parse', 'HEAD')
-            facts = commit_facts(worktree, commit)
-            parent, tree, message, paths = facts.parent, facts.tree, facts.message, facts.paths
-            if parent != active.start_head or tree != active.tree or message != commit_message(task) or sorted(paths) != sorted(active.changes):
-                raise StateError('commit hook changed the expected commit; inspect journal')
-            active.commit = commit
-            active.phase = 'committed'
-            runtime.save(path, state)
-            if not runtime.clean(worktree):
-                raise StateError('commit hook changed worktree; completion not finalized')
-            record = {'task_id': task.id, 'outcome': commit, 'start_head': active.start_head, 'end_head': commit, 'tree': tree, 'evidence': active.evidence}
-            return finalize(slug, state, plan, record)
+                return state
+            return transact(worktree, task, active, save=lambda: runtime.save(path, state),
+                            finalize=lambda record: finalize(slug, state, plan, record), recorded=recorded,
+                            plan_unchanged=lambda: path.read_text() == plan.content)
         except (StateError, OSError, subprocess.CalledProcessError) as exc:
             if state.active is not None:
                 state.active.error = str(exc)
                 runtime.save(path, state)
+            raise
+
+
+def lane_complete(path: Path, context: object, group_id: str | None, assignment: str | None) -> object:
+    """Complete a lane's begun child under the lane lock; the plan Markdown is never written."""
+    import workflow as runtime
+    with runtime.lane_lock(path, runtime.lane_group_name(group_id)):
+        scope = runtime.lane_scope(path, context, group_id, assignment)
+        lane, worktree = scope.lane, scope.worktree
+        active = lane.active
+        if active is None:
+            raise StateError('completion requires an active begun task')
+        task = next((t for t in scope.plan.tasks if t.id == active.task_id), None)
+        if task is None:
+            raise StateError('active task is missing from plan')
+        runtime.check_scope(scope.plan, scope.state, group_id, assignment, task, lane=lane)
+
+        def finalize_lane(record: dict[str, object]) -> object:
+            lane.records.append(record)
+            lane.active = None
+            runtime.save_lane(path, lane)
+            return lane
+        try:
+            return transact(worktree, task, active, save=lambda: runtime.save_lane(path, lane),
+                            finalize=finalize_lane, recorded=lambda record: None,
+                            plan_unchanged=lambda: runtime.lane_plan_unchanged(path, context, lane))
+        except (StateError, OSError, subprocess.CalledProcessError) as exc:
+            if lane.active is not None:
+                lane.active.error = str(exc)
+                runtime.save_lane(path, lane)
             raise
 
 
@@ -460,6 +510,11 @@ def clean(worktree: Path) -> bool:
     return not git_output(worktree, 'status', '--porcelain', '--untracked-files=all')
 
 
+def runtime_in_progress(worktree: Path) -> bool:
+    import workflow as runtime
+    return runtime.in_progress(worktree)
+
+
 def validate_prefix(worktree: Path, plan: Plan, state: object) -> None:
     import workflow as runtime
     assert isinstance(state, runtime.Execution)
@@ -495,8 +550,7 @@ def validate_prefix(worktree: Path, plan: Plan, state: object) -> None:
 def validate_groups(plan: Plan, state: object, *, recovering: str | None = None) -> None:
     import workflow as runtime
     assert isinstance(state, runtime.Execution)
-    expected = (2 if plan.squash else 1) if plan.groups else 0
-    if state.group_protocol != expected:
+    if state.group_protocol != runtime.group_protocol(plan):
         raise StateError('group grammar and execution protocol differ')
     completed = [g for g in plan.groups if g.completed and g.id != recovering]
     if [r.get('group_id') for r in state.group_records] != [g.id for g in completed]:

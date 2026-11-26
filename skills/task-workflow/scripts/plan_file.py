@@ -15,7 +15,7 @@ from pathlib import Path
 
 # Permit direct execution and importlib loading without another installed skill.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from state_io import StateError, atomic_write, plan_lock
+from state_io import StateError, atomic_write, lanes_root, plan_lock, repo_digest
 from policy import org_repo, subject_error
 
 LOGGER = logging.getLogger('plan-file')
@@ -37,10 +37,21 @@ class PlanFileError(Exception):
 
 
 @dataclass(frozen=True)
+class LaneSidecar:
+    """The `<group-id>.json` file beside a lane worktree: which plan and token own that lane."""
+    plan_path: str
+    common_dir: str
+    slug: str
+    group_id: str
+    assignment: str
+
+
+@dataclass(frozen=True)
 class GitContext:
     common_dir: Path
     plan_root: Path
     is_faur: bool
+    lane: LaneSidecar | None = None
 
 
 @dataclass(frozen=True)
@@ -133,12 +144,57 @@ def git_context(cwd: Path | None = None) -> GitContext:
     common = Path(git_output(start, 'rev-parse', '--git-common-dir'))
     common = (start / common).resolve() if not common.is_absolute() else common.resolve()
     faur = common.name == '.bare'
-    root = common.parent if faur else Path(git_output(start, 'rev-parse', '--show-toplevel')).resolve()
+    lane = lane_sidecar(start, common)
+    if lane is not None:
+        # A lane's own toplevel holds no plans; its sidecar names the canonical plan.
+        root = Path(lane.plan_path).parent.parent
+    else:
+        root = common.parent if faur else Path(git_output(start, 'rev-parse', '--show-toplevel')).resolve()
     expected = root / '_plans'
     resolved = expected.resolve()
     if resolved != expected:
         raise PlanFileError(f'plan root escapes expected directory through a symlink: {expected}')
-    return GitContext(common, resolved, faur)
+    return GitContext(common, resolved, faur, lane)
+
+
+def lane_sidecar(start: Path, common: Path) -> LaneSidecar | None:
+    """Return the sidecar when start lies in a lane worktree under the lanes root, else None."""
+    root = lanes_root()
+    if not start.is_relative_to(root):
+        return None
+    result = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=start, capture_output=True, text=True)
+    if result.returncode:
+        return None
+    top = Path(result.stdout.strip()).resolve()
+    if top.parent.parent.parent != root:
+        return None
+    if top.parent.parent.name != repo_digest(common):
+        raise PlanFileError(f'lane {top} belongs to another repository than {common}')
+    sidecar = top.parent / f'{top.name}.json'
+    if sidecar.is_symlink() or not sidecar.is_file():
+        raise PlanFileError(f'lane sidecar is missing or not a regular file: {sidecar}')
+    try:
+        data = json.loads(sidecar.read_text(encoding='utf-8'))
+        lane = LaneSidecar(**data)
+    except (OSError, UnicodeError, ValueError, TypeError) as exc:
+        raise PlanFileError(f'lane sidecar is unreadable: {sidecar}: {exc}') from exc
+    if any(not isinstance(v, str) or not v for v in asdict(lane).values()):
+        raise PlanFileError(f'lane sidecar fields must be nonempty strings: {sidecar}')
+    if lane.common_dir != str(common):
+        raise PlanFileError(f'lane sidecar names another Git common directory: {sidecar}')
+    if (lane.slug, lane.group_id) != (top.parent.name, top.name):
+        raise PlanFileError(f'lane sidecar does not match its lane directory: {sidecar}')
+    plan = Path(lane.plan_path)
+    if not plan.is_absolute() or plan.parent.name != '_plans' or plan.name != f'{lane.slug}.md':
+        raise PlanFileError(f'lane sidecar plan path is not a canonical plan: {plan}')
+    if common.name == '.bare':
+        consistent = plan.parent == common.parent / '_plans'
+    else:
+        owner = git_context(plan.parent.parent)
+        consistent = owner.lane is None and owner.common_dir == common and owner.plan_root == plan.parent
+    if not consistent:
+        raise PlanFileError(f'lane sidecar plan belongs to another repository or worktree: {plan}')
+    return lane
 
 
 def resolve_plan(slug: str, *, cwd: Path | None = None, create_parent: bool = False) -> tuple[Path, GitContext]:
@@ -149,6 +205,8 @@ def resolve_plan(slug: str, *, cwd: Path | None = None, create_parent: bool = Fa
     if len(slug) > MAX_PLAN_SLUG:
         raise PlanFileError(f'plan slug must be at most {MAX_PLAN_SLUG} characters')
     context = git_context(cwd)
+    if context.lane is not None and context.lane.slug != slug:
+        raise PlanFileError(f'this lane belongs to plan {context.lane.slug}, not {slug}')
     expected = context.plan_root / f'{slug}.md'
     path = expected.resolve()
     if path != expected:
@@ -432,6 +490,52 @@ def parse_plan(content: str, *, is_faur: bool, runtime: bool = False) -> Plan:
                 raise PlanFileError('completed child cannot follow an uncheckpointed group')
     return Plan(content, top.get('Worktree'), top.get('Launch worktree'), top.get('Launch branch'), tasks, groups,
                 parallel, lane_links, merge_json)
+
+
+def lane_state_dir(plan_path: Path) -> Path:
+    """`_plans/.state/<slug>.lanes`: one journal and one lock per dispatched group."""
+    return plan_path.parent / '.state' / f'{plan_path.stem}.lanes'
+
+
+def group_digest(plan: Plan, group_id: str) -> str:
+    """sha256 of the Context and decisions section plus one group's block.
+
+    Lane operations compare only this digest, so other groups being checked or
+    revised is not drift for a lane.
+    """
+    group = plan.group(group_id)
+    if group is None:
+        raise PlanFileError(f'unknown group: {group_id}')
+    lines = plan.content.splitlines()
+    visible = visible_lines(plan.content)
+    context = ''
+    start = next((i for i, line in enumerate(visible) if line == '## Context and decisions'), None)
+    if start is not None:
+        end = next((i for i in range(start + 1, len(visible))
+                    if re.match(r'^#{1,2} ', visible[i]) or CHECKBOX.match(visible[i])), len(visible))
+        context = '\n'.join(lines[start:end]).strip()
+    block = '\n'.join(lines[group.line:group.end]).rstrip()
+    return hashlib.sha256(f'{context}\0{block}'.encode()).hexdigest()
+
+
+def lane_next(path: Path, plan: Plan, lane: LaneSidecar) -> Task | None:
+    """The next child of a lane's group: its active child, else the first one its journal lacks."""
+    journal = lane_state_dir(path) / f'{lane.group_id}.json'
+    try:
+        data = json.loads(journal.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise PlanFileError(f'cannot read lane journal {journal}: {exc}') from exc
+    if not isinstance(data, dict) or data.get('assignment') != lane.assignment or data.get('group_id') != lane.group_id:
+        raise PlanFileError(f'lane journal does not match this lane: {journal}')
+    records = data.get('records')
+    active = data.get('active')
+    if not isinstance(records, list) or (active is not None and not isinstance(active, dict)):
+        raise PlanFileError(f'lane journal is malformed: {journal}')
+    children = [t for t in plan.tasks if t.group_id == lane.group_id]
+    if active is not None:
+        return next((t for t in children if t.id == active.get('task_id')), None)
+    done = {r.get('task_id') for r in records if isinstance(r, dict)}
+    return next((t for t in children if t.id not in done), None)
 
 
 def successful_evidence(verify: list[list[str]], evidence: list[dict[str, object]]) -> bool:
@@ -769,7 +873,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(schedule.schedule(read_plan(path, context)), sort_keys=True))
         elif args.operation == 'next':
             plan = read_plan(path, context, runtime=args.runtime)
-            task = next((t for t in plan.tasks if not t.completed), None)
+            if context.lane is not None:
+                # A lane's children stay pending in Markdown until integration; its journal knows progress.
+                task = lane_next(path, plan, context.lane)
+            else:
+                task = next((t for t in plan.tasks if not t.completed), None)
             print(json.dumps(asdict(task) if task else None, sort_keys=True))
         else:
             print(json.dumps(asdict(validate_plan(args.slug, runtime=args.runtime)), sort_keys=True))
