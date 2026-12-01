@@ -9,9 +9,10 @@ clean worktree is never a reason to push or open a PR on your own.
 
 `faur pr` does the work: it fetches the destination, checks the branch is
 replayable onto it, pushes, generates the body from the commit subjects, and
-calls `gh`. **Your job is to write the title and call the tool.** Do not run
-`git push`, `git rebase`, `gh pr create`, or `gh pr edit` yourself, and do not
-reimplement any part of what the tool already does.
+calls `gh`. **Your job is to write the title, call the tool, and rebase when
+it says the destination moved on** (step 5). Do not run `git push`,
+`gh pr create`, or `gh pr edit` yourself, do not rebase for any other reason,
+and do not reimplement any part of what the tool already does.
 
 ## 1. Pick the worktree
 
@@ -101,12 +102,33 @@ If the tool reports that a PR already exists, say so and give the URL; offer
 `--update` if the title or body should be refreshed, but do not re-run with it
 unprompted.
 
-**When it exits non-zero, stop.** Relay its message verbatim and wait for the
-user. In particular, when the destination has moved on the tool prints the
-exact `git rebase origin/<dbranch>` to run and refuses to continue — do not run
-that rebase yourself, do not force anything through, do not open the PR another
-way. The same goes for a dirty worktree, a detached HEAD, a missing `origin`,
-or `gh` not being authenticated: report and wait.
+**When the destination has moved on, rebase and retry.** The tool has just
+fetched, prints the exact `git rebase origin/<dbranch>` to run, and refuses to
+continue. Without asking:
+
+1. In the same worktree, note `git rev-parse HEAD` as the pre-rebase commit,
+   then run exactly the printed command. Never add `--autostash`; the tool
+   already refuses a dirty worktree.
+2. On conflicts, resolve them only when both sides' intent is clear from the
+   code and commits, then `git add` and `git rebase --continue`. When any
+   conflict is ambiguous or touches behaviour you cannot verify, run
+   `git rebase --abort`, report the conflicting paths, and wait.
+3. Rerun the repository's checks, since the branch now builds on new code: its
+   documented test command (in faur organization repositories, the `faur-org`
+   pre-PR checks). If one fails, stop with the branch rebased and report the
+   failure together with the pre-rebase commit to restore.
+4. Rerun the same `faur pr` command. Its push of the rewritten branch uses
+   force-with-lease on its own — never push or force by hand.
+
+Do this at most twice per request; if the destination moves again, report and
+wait. Report every rebase with the PR: onto which commit, and which conflicts
+you resolved and how. With `--sbranch` (the branch is not checked out here),
+do not rebase: relay and wait.
+
+**Any other non-zero exit: stop.** Relay its message verbatim and wait for the
+user — do not force anything through or open the PR another way. That covers a
+dirty worktree, a detached HEAD, a missing `origin`, and `gh` not being
+authenticated.
 
 ## 6. Delete the local `--new` branch
 

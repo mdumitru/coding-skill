@@ -131,8 +131,9 @@ faur pr "<title>" --close <number>
 ```
 
 Add `--draft` only when the planned path's final acceptance result was `failed`
-or `error`. Pass no other flags. On a non-zero exit, relay the message and stop;
-the worktree stays.
+or `error`. Pass no other flags. When the destination moved on, rebase and retry
+as pr-workflow.md describes. On any other non-zero exit, or when that rebase
+stops, relay the message and stop; the worktree stays.
 
 After the PR opens, remove the unfinished task worktree as that workflow's
 step 7 describes (`finish.py <task> --remove`, dry-run first). This archives a

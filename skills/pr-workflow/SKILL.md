@@ -9,8 +9,9 @@ Follow `pr-workflow.md` in this skill directory for the full details.
 
 In short:
 - Only ever run this when explicitly asked. Never push or open a PR otherwise.
-- `faur pr` does the whole job. Your part is the title and the call. Never run
-  `git push`, `git rebase`, `gh pr create`, or `gh pr edit` yourself.
+- `faur pr` does the whole job. Your part is the title, the call, and the
+  rebase it asks for. Never run `git push`, `gh pr create`, or `gh pr edit`
+  yourself, and never rebase for any other reason.
 - Run it from the worktree holding the branch — it reads the current branch.
   If `faur-pr` is not installed, stop; do not fall back to `gh` by hand.
 - Destination: the branch the user named, else the remote's default branch
@@ -24,8 +25,10 @@ In short:
 - Flags (`--dbranch`, `--draft`, `--reviewer`, `--assign-self`, `--new`,
   `--update`, `--close`) only when the user asked for what they do. A
   `fix-issue:` request is an explicit PR request and passes `--close <number>`.
-- On a non-zero exit — most often "the destination moved on, rebase needed" —
-  stop, relay the message, and wait. Do not rebase or force anything through.
+- "The destination moved on, rebase needed": run the printed
+  `git rebase origin/<dbranch>` yourself, resolve only clear conflicts (else
+  abort and wait), rerun the repository's checks, and rerun `faur pr` — at
+  most twice. Any other non-zero exit: stop, relay, and wait; never force.
 - Report the PR URL and surface every warning the tool printed.
 - After a successful `--new` run (explicit, or implied because the source is
   the destination), delete the local `<user>/pr-…` branch the tool created with
