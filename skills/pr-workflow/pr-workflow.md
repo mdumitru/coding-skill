@@ -10,9 +10,11 @@ clean worktree is never a reason to push or open a PR on your own.
 `faur pr` does the work: it fetches the destination, checks the branch is
 replayable onto it, pushes, generates the body from the commit subjects, and
 calls `gh`. **Your job is to write the title, call the tool, and rebase when
-it says the destination moved on** (step 5). Do not run `git push`,
-`gh pr create`, or `gh pr edit` yourself, do not rebase for any other reason,
-and do not reimplement any part of what the tool already does.
+it says the destination moved on** (step 5), then append the repository's PR
+template with this skill's helper (step 6). Do not run `git push`,
+`gh pr create`, or `gh pr edit` yourself, do not edit the PR body any other
+way, do not rebase for any other reason, and do not reimplement any part of
+what the tool already does.
 
 ## 1. Pick the worktree
 
@@ -130,7 +132,39 @@ user — do not force anything through or open the PR another way. That covers a
 dirty worktree, a detached HEAD, a missing `origin`, and `gh` not being
 authenticated.
 
-## 6. Delete the local `--new` branch
+## 6. Append the repository's PR template
+
+`faur pr` writes the body from the commits and has no body option, so the
+repository's pull request template (a `pull_request_template` Markdown file
+in `.github/`, the root, or `docs/`, often a checklist) would never reach the
+PR. Whenever
+`faur pr` exited 0 having created a PR or refreshed one with `--update` — the
+refresh rewrites the body and drops the template — run, from the same
+worktree, this skill's helper by absolute path:
+
+```sh
+python3 <pr-workflow-dir>/scripts/pr_template.py <pr-url> [--tick '<item text>' ...]
+```
+
+Skip it under `--dry-run` and when the tool only reported an existing PR. The
+helper appends the template between hidden markers through `gh api`, does
+nothing when the repository has no template, and is idempotent: it replaces
+its own section, keeps every box already ticked there, and ticks in place
+instead of duplicating when someone already pasted the checklist unmarked.
+
+**Ticking.** Leave every box empty unless it is verifiably true. Follow any
+rule the repository's own instructions give for its checklist. Otherwise pass
+`--tick` (a substring matching exactly one item) only for an item you can
+confirm from this session: for example, that you ran the change's tests or
+exercised it, or that it was planned with the skills an item names. Never tick
+an item that attests to the human author's own work, such as having read or
+understood the diff. Prefer `--dry-run` first when unsure which text matches.
+
+A non-zero exit leaves the PR open with the tool's body: report its `error`
+with the PR URL and do not retry another way. Report what was appended and
+which items were ticked.
+
+## 7. Delete the local `--new` branch
 
 `--new` — passed explicitly, or implied when the source branch is the
 destination (the tool then says it is "opening the PR from a new branch") —
@@ -149,14 +183,14 @@ If it refuses (not pushed, or checked out somewhere), keep the branch and warn;
 never fall back to `-D`. Never delete the source branch this way, and leave
 the remote branch alone — the PR needs it. Report the deletion with the PR URL.
 
-## 7. Remove a shipped task worktree
+## 8. Remove a shipped task worktree
 
 The usual flow is `execute:` → `finish` → PR from the integration branch. When
 the user instead asks for a PR straight from an `execute:` task worktree that
 was never finished — `faur worktree context <name> --json` reports a valid task
 record — the PR request also authorizes removing that worktree once the PR is
 open. Only after `faur pr` exits 0 with a PR URL (not under `--dry-run`), run
-the `worktree-workflow` skill's finish wrapper in remove mode (after step 6,
+the `worktree-workflow` skill's finish wrapper in remove mode (after step 7,
 when `--new` was used), by absolute
 path, from another worktree of the workspace:
 

@@ -1,6 +1,6 @@
 ---
 name: pr-workflow
-description: Use when the user explicitly asks to open a pull request ("PR this", "open a PR", "make a pull request") for the current branch. Synthesizes the PR title from the branch's commits and opens the PR by calling `faur pr` from the worktree holding the branch — the tool fetches, checks rebase-readiness, pushes, writes the body, and calls `gh`. Never triggers on its own — only on an explicit request.
+description: Use when the user explicitly asks to open a pull request ("PR this", "open a PR", "make a pull request") for the current branch. Synthesizes the PR title from the branch's commits and opens the PR by calling `faur pr` from the worktree holding the branch — the tool fetches, checks rebase-readiness, pushes, writes the body, and calls `gh` — then appends the repository's PR template checklist. Never triggers on its own — only on an explicit request.
 ---
 
 # PR Workflow
@@ -19,6 +19,11 @@ In short:
 - Title: for a single commit, its subject verbatim; for several, one concise
   lowercase imperative line of ≤80 chars. The tool writes the body itself as a
   bullet per commit subject. Never add attribution or "generated with" footers.
+- After `faur pr` creates a PR or refreshes it with `--update`, append the
+  repository's PR template (checklist) with `scripts/pr_template.py <pr-url>`
+  — the only sanctioned body edit. Tick (`--tick '<item text>'`) only items you
+  verified this session and the repository allows; never an item attesting the
+  human's own review of the diff. No template: it does nothing.
 - In faur organization repositories, titles use `<type>(<scope>): <summary>`
   and the `faur-org` pre-PR checks run first; reviews and AI validation are
   merge conditions and never block opening the PR.
